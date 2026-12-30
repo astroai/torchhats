@@ -1,9 +1,14 @@
 """Columns of Arrow as tensors."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import torch
+
+# From so many rows on, each column gets a thread.
+_MANY = 1 << 15
 
 
 class Ragged:
@@ -13,75 +18,194 @@ class Ragged:
     `values` is a tensor, or a dict of tensors if each entry has several numbers.
     """
 
-    __slots__ = ("offsets", "values")
+    __slots__ = ("_library", "_offsets", "_values")
 
-    def __init__(self, values, offsets):
-        self.values = values
-        self.offsets = offsets
+    def __init__(self, values, offsets, library="torch"):
+        self._values = values
+        self._offsets = offsets
+        self._library = library
+
+    @property
+    def values(self):
+        return _each(self._values, self._give, texts=True)
+
+    @property
+    def offsets(self):
+        offsets = self._offsets
+        if self._library == "jax" and offsets[-1] < 1 << 31:
+            # JAX often has 32 bits only, and that is enough here.
+            offsets = offsets.int()
+        return self._give(offsets)
+
+    def _give(self, tensor):
+        return given(tensor, self._library)
+
+    def in_library(self, library, device=None):
+        """The same lists for "torch", "numpy" or "jax"."""
+        made = self.to(device) if library == "torch" and device is not None else self
+        return Ragged(_each(made._values, _texts, texts=True), made._offsets, library)
 
     def __len__(self):
-        return len(self.offsets) - 1
+        return len(self._offsets) - 1
 
     def __getitem__(self, i):
         """One list, or several that follow each other."""
         if isinstance(i, slice):
             start, stop, step = i.indices(len(self))
             if step != 1:
-                raise IndexError("only lists that follow each other can be taken out")
-            offsets = self.offsets[start : max(start, stop) + 1]
-            return Ragged(_each(self.values, lambda values: values[offsets[0] : offsets[-1]]), offsets - offsets[0])
+                raise IndexError("only lists that follow each other can be taken out. See `take`")
+            offsets = self._offsets[start : max(start, stop) + 1]
+            first, last = int(offsets[0]), int(offsets[-1])
+            values = _each(self._values, lambda values: values[first:last], texts=True)
+            return Ragged(values, offsets - offsets[0], self._library)
         if not -len(self) <= i < len(self):
             raise IndexError(f"list {i} of {len(self)}")
         i %= len(self)
-        return _each(self.values, lambda values: values[self.offsets[i] : self.offsets[i + 1]])
+        first, last = self._offsets[i : i + 2].tolist()
+        return _each(self._values, lambda values: self._give(values[first:last]), texts=True)
+
+    def take(self, rows):
+        """Some of the lists, in any order. `rows` is a tensor of whole numbers."""
+        rows = torch.as_tensor(rows, device=self._offsets.device)
+        starts = self._offsets[rows]
+        counts = self._offsets[rows + 1] - starts
+        offsets = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
+        count = int(offsets[-1])
+        entries = (starts - offsets[:-1]).repeat_interleave(counts, output_size=count)
+        entries += torch.arange(count, device=rows.device)
+        if not self._has_names():
+            return Ragged(_taken(self._values, entries), offsets, self._library)
+        made = _done(lambda values: _taken(values, entries), list(self._values.values()), count > _MANY)
+        return Ragged(dict(zip(self._values, made)), offsets, self._library)
 
     @property
     def lengths(self):
-        return self.offsets.diff()
+        return self._give(self._offsets.diff().int() if self._library == "jax" else self._offsets.diff())
 
     def padded(self, length=None, fill=0):
         """A tensor `(lists, length)`, with `fill` behind the short lists, and one that is True where there are entries.
 
         Without `length` it is the longest one. Of longer lists, only the first entries are there.
         """
-        lengths = self.lengths
-        if length is None:
-            length = int(lengths.max()) if len(lengths) else 0
+        lengths = self._offsets.diff()
+        length = (int(lengths.max()) if len(self) else 0) if length is None else length
         steps = torch.arange(length, device=lengths.device)
         is_there = steps < lengths[:, None]
-        places = (self.offsets[:-1, None] + steps)[is_there]
+        places = (self._offsets[:-1, None] + steps)[is_there]
 
-        def spread(values):
-            made = values.new_full((len(lengths), length), fill)
+        def padded(values):
+            made = values.new_full((len(self), length, *values.shape[1:]), fill)
             made[is_there] = values[places]
-            return made
+            return self._give(made)
 
-        return _each(self.values, spread), is_there
+        return _each(self._values, padded), self._give(is_there)
+
+    def reduce(self, how):
+        """One number for each list: its "sum", "mean", "min" or "max". Gradients flow through it.
+
+        Entries that are NaN do not count. A list without any others has the sum 0, and NaN for the rest.
+        """
+        kinds = {"sum": "sum", "mean": "mean", "min": "amin", "max": "amax"}
+        if how not in kinds:
+            raise ValueError(f"how is one of {', '.join(kinds)}")
+        rows = torch.arange(len(self), device=self._offsets.device).repeat_interleave(self._offsets.diff())
+
+        def reduced(values):
+            some = rows
+            if values.is_floating_point():
+                is_there = ~values.isnan()
+                values, some = values[is_there], rows[is_there]
+            elif how != "sum":
+                values = values.to(torch.float64)
+            else:
+                values = values.long()
+            made = values.new_full((len(self),), 0 if how == "sum" else torch.nan)
+            return self._give(made.scatter_reduce(0, some, values, kinds[how], include_self=how == "sum"))
+
+        return _each(self._values, reduced)
 
     def to_nested(self):
         """The lists as nested tensors of PyTorch, without a copy."""
-        return _each(self.values, lambda values: torch.nested.nested_tensor_from_jagged(values, self.offsets))
+        return _each(self._values, lambda values: torch.nested.nested_tensor_from_jagged(values, self._offsets))
 
     def to(self, *device, **how):
-        return Ragged(_each(self.values, lambda values: values.to(*device, **how)), self.offsets.to(*device, **how))
+        return self._change(lambda values: _moved(values, *device, **how))
 
     def pin_memory(self):
-        return Ragged(_each(self.values, torch.Tensor.pin_memory), self.offsets.pin_memory())
+        return self._change(_pinned)
 
-    def __repr__(self):
-        shown = {name: str(values.dtype) for name, values in self.values.items()} if self._has_names() else self.values
-        return f"Ragged({len(self)} lists, values={shown})"
+    def _change(self, change):
+        return Ragged(_each(self._values, change, texts=True), change(self._offsets), self._library)
 
     def _has_names(self):
-        return isinstance(self.values, dict)
+        return isinstance(self._values, dict)
+
+    def __reduce__(self):
+        return Ragged, (self._values, self._offsets, self._library)
+
+    def __repr__(self):
+        shown = self._values
+        if self._has_names():
+            shown = {name: "str" if _is_texts(values) else str(values.dtype) for name, values in shown.items()}
+        return f"Ragged({len(self)} lists, values={shown})"
 
 
-def _each(values, change):
+def _is_texts(column):
+    # Arrow has them until a batch is ready, because it is faster than Python.
+    return isinstance(column, (list, pa.Array))
+
+
+def _texts(column):
+    return column.to_pylist() if isinstance(column, pa.Array) else column
+
+
+def _each(values, change, texts=False):
+    """The same change for a tensor, or for each one of a dict. `texts` says whether it also works for them."""
     if isinstance(values, dict):
-        return {name: _each(value, change) for name, value in values.items()}
-    if isinstance(values, list):
+        return {name: _each(value, change, texts) for name, value in values.items()}
+    if _is_texts(values) and not texts:
         raise TypeError("lists of texts have no tensors")
     return change(values)
+
+
+def _moved(column, *device, **how):
+    """Like `Tensor.to`, but GPUs of a Mac get 32 bits for floats, because they do not know 64. Texts stay."""
+    if _is_texts(column):
+        return column
+    where = how.get("device", device[0] if device else None)
+    if column.dtype == torch.float64 and isinstance(where, (str, torch.device)) and torch.device(where).type == "mps":
+        column = column.to(torch.float32)
+    return column.to(*device, **how)
+
+
+def _pinned(column):
+    if isinstance(column, Ragged):
+        return column.pin_memory()
+    return column if _is_texts(column) else column.pin_memory()
+
+
+def _taken(column, rows):
+    if isinstance(column, pa.Array):
+        return column.take(pa.array(rows.cpu().numpy()))
+    if isinstance(column, list):
+        return [column[i] for i in rows.tolist()]
+    return column.take(rows) if isinstance(column, Ragged) else column.index_select(0, rows)
+
+
+def given(column, library, device=None):
+    """A tensor of the CPU as an array of a library, without a copy where that is possible."""
+    if library == "torch" or _is_texts(column):
+        return _texts(column)
+    if library == "numpy":
+        return column.numpy()
+    import jax
+
+    if column.dtype in (torch.int64, torch.uint64, torch.float64) and not jax.config.jax_enable_x64:
+        raise TypeError(
+            f"JAX would make 32 bits of {column.dtype}, which changes numbers. Let it have 64 bits, with "
+            'jax.config.update("jax_enable_x64", True), or leave such columns out'
+        )
+    return jax.device_put(column.numpy(), device)
 
 
 class Batch(dict):
@@ -103,29 +227,94 @@ class Batch(dict):
         if name in self._valid:
             return self._valid[name]
         column = self[name]
-        if not isinstance(column, torch.Tensor):
+        if isinstance(column, Ragged) or _is_texts(column):
             raise TypeError(f"{name} has no single numbers")
-        return torch.ones_like(column, dtype=torch.bool)
+        if isinstance(column, torch.Tensor):
+            return torch.ones_like(column, dtype=torch.bool)
+        return column.__array_namespace__().ones_like(column, dtype=bool)
 
-    def _change(self, change):
-        return Batch(
-            {name: change(column) for name, column in self.items()},
-            {name: change(column) for name, column in self._valid.items()},
-        )
+    def _change(self, change, in_threads=False):
+        made = _done(change, [*self.values(), *self._valid.values()], in_threads)
+        return Batch(zip(self, made), zip(self._valid, made[len(self) :]))
 
     def __reduce__(self):
         return Batch, (dict(self), self._valid)
 
+    def take(self, rows):
+        """Some of the rows, in any order. `rows` is a tensor of whole numbers."""
+        return self._change(lambda column: _taken(column, rows), len(rows) > _MANY)
+
+    def part(self, start, stop):
+        """Rows that follow each other. Its tensors share their memory with this batch."""
+        return self._change(lambda column: column[start:stop])
+
     def to(self, *device, **how):
-        """The same on another device. Texts stay where they are."""
-        return self._change(lambda column: column if isinstance(column, list) else column.to(*device, **how))
+        """The same on another device. Texts stay where they are. Floats with 64 bits get 32 on GPUs of a Mac."""
+        return self._change(
+            lambda column: column.to(*device, **how) if isinstance(column, Ragged) else _moved(column, *device, **how)
+        )
 
     def pin_memory(self):
-        return self._change(lambda column: column if isinstance(column, list) else column.pin_memory())
+        return self._change(_pinned)
+
+    def is_ready(self):
+        """Whether all columns are what PyTorch should get, without texts that are still in Arrow."""
+        return not any(
+            isinstance(column, pa.Array)
+            or isinstance(column, Ragged)
+            and any(
+                isinstance(v, pa.Array) for v in (column._values.values() if column._has_names() else [column._values])
+            )
+            for column in self.values()
+        )
+
+    def in_library(self, library, device=None):
+        """The same rows for "torch", "numpy" or "jax", on a device of it."""
+
+        def change(column):
+            if isinstance(column, Ragged):
+                return column.in_library(library, device)
+            return given(_moved(column, device) if library == "torch" and device else column, library, device)
+
+        return self._change(change)
+
+
+def joined(batches):
+    """The rows of several batches in one."""
+    if len(batches) == 1:
+        return batches[0]
+    names = list(batches[0])
+    valid = sorted({name for batch in batches for name in batch._valid})
+    columns = [[batch[name] for batch in batches] for name in names]
+    columns += [[batch.valid(name) for batch in batches] for name in valid]
+    made = _done(_joined, columns, sum(batch.rows for batch in batches) > _MANY)
+    return Batch(zip(names, made), zip(valid, made[len(names) :]))
+
+
+def _done(work, columns, in_threads):
+    """The same work for several columns."""
+    if not in_threads or len(columns) < 2:
+        return [work(column) for column in columns]
+    with ThreadPoolExecutor(min(len(columns), torch.get_num_threads())) as pool:
+        return list(pool.map(work, columns))
+
+
+def _joined(columns):
+    first = columns[0]
+    if isinstance(first, pa.Array):
+        return pa.concat_arrays(columns)
+    if isinstance(first, torch.Tensor):
+        return torch.cat(columns)
+    ends = torch.stack([column._offsets[-1] for column in columns]).cumsum(0)
+    offsets = [first._offsets, *(column._offsets[1:] + end for column, end in zip(columns[1:], ends))]
+    values = [column._values for column in columns]
+    if isinstance(values[0], dict):
+        return Ragged({name: _joined([value[name] for value in values]) for name in values[0]}, torch.cat(offsets))
+    return Ragged(_joined(values), torch.cat(offsets))
 
 
 def batch_of(table, fill=None):
-    """All columns of a table of Arrow."""
+    """All columns of a table of Arrow. Texts stay in Arrow until `Batch.in_library`."""
     fill = fill or {}
     valid = {}
     columns = {name: _column(column, name, fill, valid) for name, column in zip(table.column_names, table.columns)}
@@ -157,7 +346,7 @@ def _column(column, name, fill, valid):
     array = _whole(column)
     kind = array.type
     if _is_text(kind) or pa.types.is_binary(kind) or pa.types.is_large_binary(kind):
-        return array.to_pylist()
+        return array
     if _is_list(kind):
         return _lists(array, name, fill)
     if pa.types.is_fixed_size_list(kind):
@@ -184,9 +373,9 @@ def _numbers(array, name, fill):
         array = array.view(pa.int32() if kind.bit_width == 32 else pa.int64())
     elif not (pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_boolean(kind)):
         raise TypeError(f"column {name} has the type {kind}, for which there are no tensors. Leave it out of `columns`")
-    is_there = None
+    is_there = value = None
     if array.null_count:
-        is_there = torch.from_numpy(np.array(array.is_valid().to_numpy(zero_copy_only=False)))
+        is_there = torch.from_numpy(array.is_valid().to_numpy(zero_copy_only=False))
         if name in fill:
             value = fill[name]
         elif pa.types.is_floating(array.type):
@@ -196,11 +385,15 @@ def _numbers(array, name, fill):
                 f"column {name} lacks some values, and {array.type} has no number for that. "
                 f"Say what should be there with fill={{{name!r}: -1}}"
             )
-        value = np.float16(value) if pa.types.is_float16(array.type) else value
-        array = array.fill_null(pa.scalar(value, array.type))
-    numbers = array.to_numpy(zero_copy_only=False)
-    # The memory of Arrow can belong to somebody else, and nobody may write to it. Shuffled batches are copies anyway.
-    return torch.from_numpy(numbers if numbers.flags.writeable else numbers.copy()), is_there
+        # An error if the type has no such number.
+        pa.scalar(np.float16(value) if pa.types.is_float16(array.type) else value, array.type)
+    if pa.types.is_boolean(array.type):
+        array = array if is_there is None else array.fill_null(value)
+        return torch.from_numpy(array.to_numpy(zero_copy_only=False)), is_there
+    # No copy. Arrow made this memory for the table that was just read, and nobody else has it.
+    values = pa.Array.from_buffers(array.type, len(array), [None, array.buffers()[1]], offset=array.offset)
+    values = torch.from_dlpack(values)
+    return (values if is_there is None else values.masked_fill_(~is_there, value)), is_there
 
 
 def _offsets(array, name):
@@ -223,9 +416,7 @@ def _lists(array, name, fill):
 
 def _entries(array, name, fill):
     array = _whole(array)
-    if _is_text(array.type):
-        return array.to_pylist()
-    return _numbers(array, name, fill)[0]
+    return array if _is_text(array.type) else _numbers(array, name, fill)[0]
 
 
 def _struct(array, name, fill):

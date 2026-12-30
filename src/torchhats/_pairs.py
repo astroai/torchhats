@@ -1,0 +1,307 @@
+"""Two catalogs side by side: rows that are close to each other on the sky, or that have the same number."""
+
+from typing import NamedTuple
+
+import numpy as np
+import pyarrow as pa
+
+from . import _sky
+from ._catalog import Catalog
+from ._match import match
+from ._read import check, in_order, names_in
+
+_ROW = "__row"
+_DISTANCE = "_dist_arcsec"
+
+
+class Near:
+    """Pairs by their places."""
+
+    def __init__(self, arcsec, neighbours, beyond):
+        # An early error, with the words of `match`.
+        match([0.0], [0.0], [0.0], [0.0], arcsec, neighbours=neighbours, beyond=beyond)
+        self.arcsec, self.neighbours, self.beyond = arcsec, neighbours, beyond
+
+    def names(self, left, right):
+        """The columns that it needs of both catalogs."""
+        return [left.ra, left.dec], [right.ra, right.dec]
+
+    def pairs(self, left, right):
+        """The rows of pairs in two tables with these columns, and how far they are from each other."""
+        places = [column.to_numpy() for column in (*left.columns, *right.columns)]
+        return [made.numpy() for made in match(*places, self.arcsec, neighbours=self.neighbours, beyond=self.beyond)]
+
+
+class Same:
+    """Pairs by the values of a column."""
+
+    def __init__(self, left, right, arcsec):
+        self.left, self.right, self.arcsec = left, right, arcsec
+
+    def names(self, left, right):
+        return [self.left, left.ra, left.dec], [self.right, right.ra, right.dec]
+
+    def pairs(self, left, right):
+        one, other = (table[0].to_numpy() for table in (left, right))
+        _, codes = np.unique(np.concatenate([one, other]), return_inverse=True)
+        one, other = codes[: len(one)], codes[len(one) :]
+        order = np.argsort(other, kind="stable")
+        first, last = (np.searchsorted(other[order], one, side) for side in ("left", "right"))
+        rows = np.repeat(np.arange(len(one)), last - first)
+        others = order[
+            np.arange(len(rows)) + np.repeat(first - (np.cumsum(last - first) - (last - first)), last - first)
+        ]
+        places = [table[i].to_numpy() for table in (left, right) for i in (1, 2)]
+        here, there = _sky.vectors(*places[:2]), _sky.vectors(*places[2:])
+        return rows, others, np.degrees(_sky.distances(here[rows], there[others])) * 3600
+
+
+class Pairs(Catalog):
+    """The rows of a catalog with those of another one that belong to them.
+
+    It is a catalog like any other: `batches` and `read` have the columns of the first catalog under their names, and
+    those of the second one behind its name and a dot. The first one decides about the parts, the regions and the order.
+    For each part, the second catalog is read around it, also over the edges of its own parts, so no pair is lost. If it
+    has a margin that is wide enough, that is read for the edges, because it is smaller.
+    """
+
+    def __init__(self, left, right, name, how_to_match, how, lists):
+        if type(right) is not Catalog:
+            raise TypeError(
+                "the second catalog cannot be made of pairs. Match them one after another, with the first one"
+            )
+        if how not in ("inner", "left"):
+            raise ValueError('how is "inner" or "left"')
+        for catalog in (left, right):
+            if catalog._sky.ra is None or catalog._sky.dec is None or any(part.order is None for part in catalog.parts):
+                raise ValueError("only catalogs of HATS say where their rows are on the sky")
+        super().__init__(left._files, left.parts, left.properties, left._library, left._device)
+        self._collection, self._is_whole = left._collection, False
+        self.left, self.right, self.name = left, right, name
+        self.match, self.how, self.lists = how_to_match, how, lists
+        margin = right.margin
+        is_wide = margin is not None and float(margin.properties.get("hats_margin_threshold", 0)) >= how_to_match.arcsec
+        self._edges = {(part.order, part.pixel): part for part in margin.parts} if is_wide else None
+        # Where the parts of the second catalog are, in the order of the sky.
+        order = np.argsort([part.pixel << 2 * (_sky.FINEST - part.order) for part in right.parts])
+        self._others = [right.parts[i] for i in order]
+        ranges = [_sky.ranges_of(part.order, [part.pixel])[0] for part in self._others]
+        self._places = np.array(ranges, np.int64).reshape(-1, 2)
+
+    def search(self, region):
+        left = self.left.search(region)
+        return self._with(left=left, parts=left.parts)
+
+    def find(self, column, values):
+        left = self.left.find(column, values)
+        return self._with(left=left, parts=left.parts)
+
+    def _reader(self, part):
+        return _PairReader(self, part)
+
+    def _around(self, part, ra, dec):
+        """Readers for the rows of the second catalog that can belong to places in a part."""
+        radius = np.radians(self.match.arcsec / 3600)
+        # Not finer than needed, so that there are not many more pixels than places.
+        order = min(_sky.order_for(radius), min(part.order + 6, _sky.FINEST))
+        if order < 0:
+            wanted = _sky.ranges_of(0, np.arange(12))
+        else:
+            cells = np.unique(_sky.pixels(order, ra, dec).numpy())
+            wanted = _sky.ranges_of(order, _sky.with_neighbours(order, cells))
+        first = np.searchsorted(self._places[:, 1], wanted[:, 0], "right")
+        last = np.searchsorted(self._places[:, 0], wanted[:, 1], "left")
+        touched = np.unique(np.concatenate([np.arange(*some) for some in zip(first, last)]).astype(np.int64))
+        mine = _sky.ranges_of(part.order, [part.pixel])[0]
+        found = []
+        main = [i for i in touched if self._places[i, 0] <= mine[0] and mine[1] <= self._places[i, 1]]
+        if main and len(touched) > 1 and self._edges is not None:
+            # One part has all of these places, and its margin what is around it.
+            outside = _sky.without(wanted, self._places[main])
+            other = self._others[main[0]]
+            touched = main
+            if (edge := self._edges.get((other.order, other.pixel))) is not None:
+                found.append((self.right.margin, edge, outside))
+        for i in touched:
+            found.append((self.right, self._others[i], _sky.common(wanted, self._places[i : i + 1])))
+        for catalog, one, ranges in found:
+            size = 1 << 2 * (_sky.FINEST - one.order)
+            is_all = catalog is self.right and (ranges[:, 1] - ranges[:, 0]).sum() == size
+            yield (catalog if is_all else catalog._with(_regions=(*catalog._regions, _sky.Ranges(ranges))))._reader(one)
+
+
+class _Rows:
+    """Rows of several groups, of one or more readers, one after another."""
+
+    def __init__(self, readers, names):
+        self._pieces, tables, count = [], [], 0
+        for reader in readers:
+            for unit in reader.units():
+                found = reader.find(unit)
+                table = reader.take(unit, found, names)
+                if table.num_rows:
+                    self._pieces.append((reader, unit, found, count))
+                    tables.append(table)
+                    count += table.num_rows
+        self._keys = pa.concat_tables(tables) if tables else None
+        self.count = count
+
+    def keys(self, names, nothing):
+        return self._keys.select(names) if self._keys is not None else nothing(names)
+
+    def table(self, names, rows, nothing):
+        """Columns of some rows, which can come several times. A row of -1 has no values."""
+        some, places = np.unique(rows[rows >= 0], return_inverse=True)
+        known = [name for name in names if self._keys is not None and name in self._keys.column_names]
+        new = [name for name in names if name not in known]
+        tables = []
+        for i, (reader, unit, found, start) in enumerate(self._pieces):
+            stop = self._pieces[i + 1][3] if i + 1 < len(self._pieces) else self.count
+            mine = some[np.searchsorted(some, start) : np.searchsorted(some, stop)] - start
+            if len(mine) and new:
+                tables.append(reader.take(unit, found, new, None if len(mine) == stop - start else mine))
+        table = pa.concat_tables(tables) if tables else nothing(new) if new or not known else None
+        if known:
+            keys = self._keys.select(known).take(pa.array(some))
+            for name in known if table is not None else ():
+                table = table.append_column(keys.schema.field(name), keys[name])
+            table = keys if table is None else table
+        at = np.full(len(rows), -1)
+        at[rows >= 0] = places
+        if len(at) == table.num_rows and (at == np.arange(len(at))).all():
+            return in_order(table, names)
+        return in_order(table.take(pa.array(at, mask=at < 0)), names)
+
+
+class _Found(NamedTuple):
+    """Pairs in a part. In `lists`, `offsets` say which of them belong to each row."""
+
+    mine: _Rows
+    others: _Rows
+    left: np.ndarray
+    right: np.ndarray
+    arcsec: np.ndarray
+    offsets: np.ndarray | None
+
+
+class _PairReader:
+    """The pairs of one part, with what `Reader` can do. A part is one unit."""
+
+    def __init__(self, pairs, part):
+        self._pairs, self._part = pairs, part
+        self._left = pairs.left._reader(part)
+        self._sample = None
+
+    def units(self):
+        return [0]
+
+    def size(self, unit, names):
+        mine, _, _ = self._split(names) if names is not None else (None, None, None)
+        return sum(self._left.size(unit, mine) for unit in self._left.units())
+
+    def _other(self):
+        """Any part of the second catalog, for its columns."""
+        if self._sample is None:
+            if not self._pairs._others:
+                raise ValueError("no part of the second catalog is there")
+            self._sample = self._pairs.right._reader(self._pairs._others[0])
+        return self._sample
+
+    @property
+    def schema(self):
+        name = self._pairs.name
+        others = [field.with_name(f"{name}.{field.name}") for field in self._other().schema]
+        others.append(pa.field(f"{name}.{_DISTANCE}", pa.float64()))
+        if self._pairs.lists:
+            others = [pa.field(field.name, pa.large_list(field.type)) for field in others]
+        return pa.schema([*self._left.schema, *others])
+
+    def _split(self, names):
+        """The names of columns for each of the two catalogs, without the name of the second one, and whether somebody
+        wants the distance."""
+        start = f"{self._pairs.name}."
+        if names is None:
+            return list(self._left.schema.names), list(self._other().schema.names), True
+        # A column of the first catalog can have a dot in its name too.
+        others = [name for name in names if name.startswith(start) and name not in self._left.schema.names]
+        mine = [name for name in names if name not in others]
+        others = [name.removeprefix(start) for name in others]
+        return mine, [name for name in others if name != _DISTANCE], _DISTANCE in others
+
+    def find(self, unit):
+        pairs = self._pairs
+        mine, others = pairs.match.names(pairs.left._sky, pairs.right._sky)
+        rows = _Rows([self._left], mine)
+        here = rows.keys(mine, self._left.nothing)
+        places = [here[name].to_numpy() for name in (pairs.left._sky.ra, pairs.left._sky.dec)]
+        other = _Rows(pairs._around(self._part, *places) if rows.count else (), others)
+        if other.count:
+            left, right, arcsec = pairs.match.pairs(here, other.keys(others, None))
+        else:
+            left, right, arcsec = np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0)
+        if pairs.lists:
+            counts = np.bincount(left, minlength=rows.count)
+            left = np.arange(rows.count) if pairs.how == "left" else np.flatnonzero(counts)
+            found = _Found(rows, other, left, right, arcsec, np.append(0, np.cumsum(counts[left])))
+        else:
+            if pairs.how == "left":
+                alone = np.flatnonzero(np.bincount(left, minlength=rows.count) == 0)
+                left, right = np.append(left, alone), np.append(right, np.full(len(alone), -1))
+                order = np.argsort(left, kind="stable")
+                left, right, arcsec = left[order], right[order], np.append(arcsec, np.full(len(alone), np.nan))[order]
+            found = _Found(rows, other, left, right, arcsec, None)
+        if pairs._where is None:
+            return found
+        table = self.take(unit, found, names_in(pairs._where, self.schema.names))
+        wanted = table.append_column(_ROW, pa.array(np.arange(table.num_rows))).filter(pairs._where)[_ROW].to_numpy()
+        return self._some(found, wanted)
+
+    @staticmethod
+    def _some(found, rows):
+        """Only some of the rows of what was found."""
+        if found.offsets is None:
+            return found._replace(left=found.left[rows], right=found.right[rows], arcsec=found.arcsec[rows])
+        starts, counts = found.offsets[rows], np.diff(found.offsets)[rows]
+        offsets = np.append(0, np.cumsum(counts))
+        others = np.arange(offsets[-1]) + np.repeat(starts - offsets[:-1], counts)
+        return found._replace(
+            left=found.left[rows], right=found.right[others], arcsec=found.arcsec[others], offsets=offsets
+        )
+
+    def count(self, unit, found):
+        return len(found.left)
+
+    def nothing(self, names):
+        nothing = np.empty(0, np.int64)
+        none = _Rows((), [])
+        offsets = np.zeros(1, np.int64) if self._pairs.lists else None
+        return self.take(0, _Found(none, none, nothing, nothing, np.empty(0), offsets), names)
+
+    def take(self, unit, found, names=None, some=None):
+        if some is not None:
+            found = self._some(found, some)
+        names = self.schema.names if names is None else list(dict.fromkeys(names))
+        mine, others, with_distance = self._split(names)
+        check(mine, self._left.schema)
+        check(others, self._other().schema)
+        table = found.mine.table(mine, found.left, self._left.nothing) if mine else None
+        columns = dict(zip(table.column_names, table.columns)) if mine else {}
+        if others:
+            table = found.others.table(others, found.right, self._other().nothing)
+            for name, column in zip(table.column_names, table.columns):
+                columns[f"{self._pairs.name}.{name}"] = self._listed(column, found)
+        if with_distance:
+            distance = pa.array(found.arcsec, mask=np.isnan(found.arcsec))
+            columns[f"{self._pairs.name}.{_DISTANCE}"] = self._listed(distance, found)
+        # In the order in which somebody asked for them, where parts of a column come with the first one.
+        order = [next(made for made in columns if name == made or name.startswith(f"{made}.")) for name in names]
+        return pa.table({name: columns[name] for name in dict.fromkeys(order)})
+
+    def _listed(self, column, found):
+        if found.offsets is None:
+            return column
+        if isinstance(column, pa.ChunkedArray):
+            column = column.combine_chunks() if column.num_chunks != 1 else column.chunk(0)
+            if isinstance(column, pa.ChunkedArray):
+                column = pa.array([], column.type) if not column.num_chunks else pa.concat_arrays(column.chunks)
+        return pa.LargeListArray.from_arrays(pa.array(found.offsets), column)

@@ -1,0 +1,277 @@
+"""Rows of one part of a catalog, with only the columns, groups of rows and pages that somebody needs."""
+
+import fsspec
+import numpy as np
+import pyarrow as pa
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
+
+from . import _sky
+from ._files import Far, Near, Pieces
+from ._pages import Pages, joined_tables
+
+PIXEL = "_healpix_29"
+_ROW = "__row"
+
+
+class File:
+    """An open file of Parquet."""
+
+    def __init__(self, files, place):
+        self.is_near = isinstance(files, fsspec.implementations.local.LocalFileSystem)
+        self._source = Near(place) if self.is_near else Far(files, place)
+        # From a server, pyarrow gets the end of the file only, and later the columns.
+        source = self._source.file if self.is_near else pa.BufferReader(self._source.end())
+        self._about = pq.ParquetFile(source, pre_buffer=False)
+        self.metadata = self._about.metadata
+        self.schema = self._about.schema_arrow
+        self._paths = None
+        self._pages = None
+
+    def leaves(self, names):
+        """The numbers of the columns of numbers that belong to some names."""
+        if self._paths is None:
+            schema = self.metadata.schema
+            self._paths = [schema.column(i).path for i in range(self.metadata.num_columns)]
+        wanted = set(names)
+        found = []
+        for i, path in enumerate(self._paths):
+            steps = path.split(".")
+            if path in wanted or any(".".join(steps[:n]) in wanted for n in range(1, len(steps))):
+                found.append(i)
+        return found
+
+    def size(self, group, names, unpacked=False):
+        """How many bytes some columns of a group have."""
+        about = self.metadata.row_group(group)
+        chunks = [about.column(i) for i in self.leaves(names)]
+        return sum(chunk.total_uncompressed_size if unpacked else chunk.total_compressed_size for chunk in chunks)
+
+    def is_small(self, group, names):
+        """Whether columns are read as a whole faster than one finds the right pages."""
+        return self.size(group, names) <= self._source.small
+
+    def pages(self, group, leaves):
+        """What knows the pages of some columns, or None if the file does not say where they are."""
+        about = self.metadata.row_group(group)
+        if not all(about.column(i).has_offset_index for i in leaves):
+            return None
+        if self._pages is None:
+            self._pages = Pages(self.metadata, self._source.footer(), self._source)
+        return self._pages
+
+    def read(self, group, names, rows=None):
+        """Some columns of a group, and of those all rows or the sorted `rows`."""
+        if not names or rows is not None and not len(rows):
+            return self._about.read_row_groups([], columns=names)
+        if rows is not None and 2 * len(rows) <= self.metadata.row_group(group).num_rows:
+            leaves = self.leaves(names)
+            if not self.is_small(group, names) and (pages := self.pages(group, leaves)):
+                try:
+                    return joined_tables(pages.read(group, leaves, rows))
+                except TypeError:
+                    # Lists of a kind whose parts cannot be put together, such as maps.
+                    pass
+        if self.is_near:
+            source = self._source.file
+        else:
+            about = self.metadata.row_group(group)
+            source = Pieces(self._source, [_extent(about.column(i)) for i in self.leaves(names)])
+        # One of its own for each read, because several threads read at once.
+        file = pq.ParquetFile(source, metadata=self.metadata, pre_buffer=False)
+        table = file.read_row_group(group, columns=names)
+        return table if rows is None else table.take(pa.array(rows))
+
+    def groups(self, where):
+        """The groups of rows that can have what `where` wants, by the least and largest numbers of their columns."""
+        if where is None:
+            return range(self.metadata.num_row_groups)
+        return self.groups_of(self.metadata, self.schema, where)
+
+    @staticmethod
+    def groups_of(metadata, schema, where):
+        footer = pa.BufferOutputStream()
+        metadata.write_metadata_file(footer)
+        fragment = ds.ParquetFileFormat().make_fragment(pa.BufferReader(footer.getvalue()))
+        return [group.id for group in fragment.subset(where, schema=schema).row_groups]
+
+
+def _extent(chunk):
+    """Where the bytes of a column are."""
+    start = chunk.data_page_offset
+    if chunk.has_dictionary_page and 0 < chunk.dictionary_page_offset < start:
+        start = chunk.dictionary_page_offset
+    return start, start + chunk.total_compressed_size
+
+
+class Part:
+    """The rows of one pixel of the sky, or of any file."""
+
+    __slots__ = ("is_folder", "is_margin", "order", "pixel", "place")
+
+    def __init__(self, place, order=None, pixel=None, is_folder=False, is_margin=False):
+        self.place = place
+        self.order = order
+        self.pixel = pixel
+        self.is_folder = is_folder
+        self.is_margin = is_margin
+
+    def cells(self):
+        """The pixels in which its rows can be. Those of a margin are around the pixel."""
+        return _sky.with_neighbours(self.order, [self.pixel]) if self.is_margin else np.array([self.pixel])
+
+    def __repr__(self):
+        return f"Part({self.place!r})" if self.order is None else f"Part(order={self.order}, pixel={self.pixel})"
+
+
+class Reader:
+    """An open part: a file, or several that count as one. It can be used by several threads.
+
+    files: a file system of fsspec.
+    sky: names of the columns with the right ascension, the declination and the pixel, and the order of the pixel.
+    regions: parts of the sky, and only rows in all of them count.
+    where: an expression of Arrow, and only rows for which it is true count.
+    """
+
+    def __init__(self, files, part, sky, regions=(), where=None):
+        places = [part.place]
+        if part.is_folder:
+            places = sorted(place for place in files.ls(part.place, detail=False) if place.endswith(".parquet"))
+        self.files = [File(files, place) for place in places]
+        self._sky, self._regions, self._where = sky, regions, where
+        self._ranges = None
+        for region in regions:
+            ranges = np.concatenate([region.ranges(part.order, int(cell)) for cell in part.cells()])
+            self._ranges = ranges if self._ranges is None else _sky.common(self._ranges, ranges)
+
+    @property
+    def schema(self):
+        return self.files[0].schema
+
+    def units(self):
+        """The groups of rows that can have what is wanted: the number of a file, and that of a group in it."""
+        found = [(i, group) for i, file in enumerate(self.files) for group in file.groups(self._where)]
+        return found if self._ranges is None else [unit for unit in found if self._can_have(*unit)]
+
+    def _can_have(self, i, group):
+        """Whether pixels of a group are in the ranges, as far as the file says."""
+        file = self.files[i]
+        for leaf in file.leaves([self._sky.pixel]):
+            known = file.metadata.row_group(group).column(leaf).statistics
+            if known is not None and known.has_min_max:
+                ranges = self._sky.coarse(self._ranges)
+                return bool(((ranges[:, 0] <= known.max) & (ranges[:, 1] > known.min)).any())
+        return True
+
+    def size(self, unit, names):
+        """About how much memory a unit needs."""
+        return self.files[unit[0]].size(unit[1], self.schema.names if names is None else names, unpacked=True)
+
+    def nothing(self, names):
+        """A table without rows."""
+        names = self.schema.names if names is None else names
+        check(names, self.schema)
+        return in_order(self.files[0].read(0, names, np.empty(0, np.int64)), names)
+
+    def find(self, unit):
+        """Which rows of a unit are wanted: their sorted numbers, or None for all, and the columns that were read for
+        that. This is for `take` and `count`."""
+        if not self._regions and self._where is None:
+            return None, None
+        file, group = self.files[unit[0]], unit[1]
+        count = file.metadata.row_group(group).num_rows
+        names, places, has_pixels = [], [self._sky.ra, self._sky.dec], self._sky.pixel in file.schema.names
+        for region in self._regions:
+            names += [self._sky.pixel] if has_pixels and isinstance(region, _sky.Ranges) else places
+        if self._where is not None:
+            names += names_in(self._where, file.schema.names)
+        names = list(dict.fromkeys(names))
+        rows = self._between(file, group, names, count) if self._regions and has_pixels else None
+        table = file.read(group, names, rows)
+        rows = np.arange(count) if rows is None else rows
+        is_in = np.ones(len(rows), bool)
+        for region in self._regions:
+            if has_pixels and isinstance(region, _sky.Ranges):
+                is_in &= _sky.within(self._sky.coarse(region.all), table[self._sky.pixel].to_numpy())
+            else:
+                is_in &= region.has(*(table[name].to_numpy() for name in places))
+        if not is_in.all():
+            table, rows = table.filter(pa.array(is_in)), rows[is_in]
+        if self._where is not None:
+            table = table.append_column(_ROW, pa.array(rows)).filter(self._where)
+            rows = table[_ROW].to_numpy()
+        return None if len(rows) == count else rows, table
+
+    def _between(self, file, group, names, count):
+        """The rows of the pages that have pixels in the ranges, if it is worth to look for them."""
+        leaves = file.leaves([self._sky.pixel])
+        if file.is_small(group, names) or not (pages := file.pages(group, leaves)):
+            return None
+        rows = pages.rows_between(group, leaves[0], self._sky.coarse(self._ranges))
+        return rows if 2 * len(rows) <= count else None
+
+    def count(self, unit, found):
+        """How many rows `find` has found."""
+        return self.files[unit[0]].metadata.row_group(unit[1]).num_rows if found[0] is None else len(found[0])
+
+    def take(self, unit, found, names=None, some=None):
+        """A table with some columns, or all of them, of the rows that `find` has found, or of `some` of those, which
+        are sorted. It reads only what `find` has not."""
+        file, group = self.files[unit[0]], unit[1]
+        rows, known = found
+        names = file.schema.names if names is None else list(dict.fromkeys(names))
+        check(names, file.schema)
+        old = [] if known is None else [name for name in names if name in known.column_names]
+        new = [name for name in names if name not in old]
+        if some is not None:
+            rows = some if rows is None else rows[some]
+            known = known.take(pa.array(some)) if old else None
+        table = file.read(group, new, rows) if new or not old else known.select(old)
+        if new:
+            for name in old:
+                table = table.append_column(known.schema.field(name), known[name])
+        return in_order(table, names)
+
+
+class Sky:
+    """What a catalog calls the columns with places."""
+
+    def __init__(self, properties):
+        self.ra = properties.get("hats_col_ra")
+        self.dec = properties.get("hats_col_dec")
+        self.pixel = properties.get("hats_col_healpix", PIXEL)
+        self._shift = 2 * (_sky.FINEST - int(properties.get("hats_col_healpix_order", _sky.FINEST)))
+
+    def coarse(self, ranges):
+        """Ranges of the finest order as those of the order that the column has."""
+        if not self._shift:
+            return ranges
+        return _sky.united(ranges[:, 0] >> self._shift, (ranges[:, 1] - 1 >> self._shift) + 1)
+
+    def fine(self, ranges):
+        """The other way round."""
+        return ranges << self._shift
+
+
+def check(names, schema):
+    """An error for names that are not there. A name can go into a struct, such as "lightcurve.mag"."""
+    for name in names:
+        kind = schema
+        for step in [name] if name in schema.names else name.split("."):
+            index = kind.get_field_index(step) if isinstance(kind, (pa.Schema, pa.StructType)) else -1
+            if index < 0:
+                raise KeyError(f"there is no column {name}, but {', '.join(schema.names)}")
+            kind = kind.field(index).type
+
+
+def names_in(where, names):
+    # Arrow has no function for this. A name too much only costs time.
+    text = str(where)
+    return [name for name in names if name in text]
+
+
+def in_order(table, names):
+    """Only what was asked for. Arrow has the columns in the order of the file."""
+    return table.select(
+        list(dict.fromkeys(name if name in table.column_names else name.split(".")[0] for name in names))
+    )
