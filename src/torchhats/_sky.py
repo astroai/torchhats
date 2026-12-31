@@ -46,6 +46,14 @@ def degrees(values, device=None):
     return torch.as_tensor(values, dtype=torch.float64, device=device)
 
 
+def distinct(numbers):
+    """Each whole number once, in their order. NumPy has a slower way, which makes a table of them."""
+    numbers = np.sort(np.asarray(numbers), axis=None)
+    is_new = np.ones(len(numbers), bool)
+    np.not_equal(numbers[1:], numbers[:-1], out=is_new[1:])
+    return numbers[is_new]
+
+
 def _every_other_bit(number):
     number = number & 0x5555555555555555
     for shift, mask in (
@@ -117,7 +125,7 @@ def with_neighbours(order, pixels):
         there_x, there_y = np.where(turns & 4, there_y, there_x), np.where(turns & 4, there_x, there_y)
         # Some corners belong to three pixels only.
         found.append(((there << 2 * order) + _with_gaps(there_x) + (_with_gaps(there_y) << 1))[there >= 0])
-    return np.unique(np.concatenate(found))
+    return distinct(np.concatenate(found))
 
 
 def centers(order, pixels):
@@ -163,7 +171,7 @@ def around(order, pixels, radius, finest=FINEST):
     x = np.concatenate([side, side, side * 0, side * 0 + side[-1]])
     y = np.concatenate([side * 0, side * 0 + side[-1], side, side])
     edges = (np.asarray(pixels)[:, None] << 2 * (fine - order)) + _with_gaps(x) + (_with_gaps(y) << 1)
-    return either(ranges_of(order, np.unique(pixels)), ranges_of(fine, with_neighbours(fine, edges.ravel())))
+    return either(ranges_of(order, distinct(pixels)), ranges_of(fine, with_neighbours(fine, edges.ravel())))
 
 
 # Ranges of pixels of the finest order: an array (n, 2) with the first one and that behind the last one, sorted and apart.
@@ -181,7 +189,7 @@ def cells_of(order, ranges):
     shift = 2 * (FINEST - order)
     first, last = ranges[:, 0] >> shift, ranges[:, 1] - 1 >> shift
     counts = last - first + 1
-    return np.unique(np.arange(counts.sum()) + np.repeat(first - (np.cumsum(counts) - counts), counts))
+    return distinct(np.arange(counts.sum()) + np.repeat(first - (np.cumsum(counts) - counts), counts))
 
 
 def united(starts, stops):

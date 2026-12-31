@@ -7,7 +7,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from . import _sky
-from ._files import Far, Near, Pieces
+from ._files import Far, Near, Pieces, again
 from ._pages import Pages, joined_tables, joins
 
 PIXEL = "_healpix_29"
@@ -134,7 +134,8 @@ class Reader:
     def __init__(self, files, part, sky, regions=(), where=None):
         places = [part.place]
         if part.is_folder:
-            places = sorted(place for place in files.ls(part.place, detail=False) if place.endswith(".parquet"))
+            found = again(lambda: files.ls(part.place, detail=False))
+            places = sorted(place for place in found if place.endswith(".parquet"))
         self.files = [File(files, place) for place in places]
         self._sky, self._regions, self._where = sky, regions, where
         self._ranges = None

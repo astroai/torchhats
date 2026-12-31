@@ -1,8 +1,9 @@
 # torchhats
 
-Catalogs of the sky as batches of tensors for PyTorch, with light curves and spectra as lists of different lengths. It
-reads [HATS](https://hats.readthedocs.io), which cuts a catalog into files of Parquet by pixels of the sky, and any other
-files of Parquet. It is a thin layer of Python on pyarrow, and does not write files.
+Catalogs of the sky as batches of tensors for PyTorch, JAX and NumPy, with light curves and spectra as lists of different
+lengths. It reads and writes [HATS](https://hats.readthedocs.io), which cuts a catalog into files of Parquet by pixels of
+the sky, and reads any other files of Parquet. It searches places on the sky, and matches catalogs with each other. It is
+written in Python on pyarrow and PyTorch, with nothing to compile.
 
 ```python
 import torchhats
@@ -17,21 +18,66 @@ for batch in catalog.batches(4096, columns, shuffle=True, seed=1):
     curves.values["g_flux"], curves.offsets  # all numbers in a row, and where each curve begins
     curves[7]["g_flux"]  # one curve
     padded, is_there = curves.padded(200)  # {"g_obs_time": (4096, 200), "g_flux": (4096, 200)}
+    curves.reduce("mean")["g_flux"]  # one number for each curve, with gradients
     curves.to_nested()  # nested tensors of PyTorch
 
-catalog.cone(ra=200.3, dec=-47.2, radius=0.02).read(columns)  # degrees. Only files that can have such rows are opened
+catalog.cone(ra=200.3, dec=-47.2, radius=0.02).read(columns)  # all of these rows as one batch
 ```
+
+`read` gives one batch, `table` one table of Arrow for pandas or polars, and `batches` a loop.
+
+## Some of the rows
+
+Each of these gives a catalog again, so they can follow each other. Files, groups of rows and pages that cannot have such a
+row are not read.
+
+```python
+import pyarrow.compute as pc
+
+catalog.cone(ra, dec, radius)  # degrees
+catalog.box(ra=(350, 10), dec=(-5, 5))
+catalog.polygon([(10, 0), (20, 0), (15, 8)])  # edges along great circles, also with dents
+catalog.moc(moc)  # a mocpy.MOC, or ranges of pixels
+catalog.pixels(5, [1200, 1201])  # HEALPix. torchhats.pixels(order, ra, dec) has the numbers
+catalog.where(pc.field("ruwe") < 1.4)
+catalog.find("source_id", [5870536848431465216])  # with the index of a collection
+catalog[:10]  # the first ten files
+```
+
+`count()` says how many rows there are, and `statistics()` has the least and largest value of each column, from the ends of
+the files. If the files have an index of their pages, as those of Gaia do, a few light curves are a few small requests to a
+server, and not a column of gigabytes.
+
+## Two catalogs
+
+```python
+gaia = torchhats.open("https://data.lsdb.io/hats/gaia_dr3")
+ztf = torchhats.open("https://data.lsdb.io/hats/ztf_dr22")
+pairs = gaia.cone(150, 30, 0.1).crossmatch(ztf, "ztf", arcsec=1)
+pairs.read(["source_id", "bp_rp", "ztf.objectid", "ztf.mag", "ztf._dist_arcsec"])
+gaia.crossmatch(
+    ztf, "ztf", arcsec=1, neighbours=None, lists=True
+)  # each star once, with all of its objects as a Ragged
+gaia.join(curves, "curves", on="source_id")  # rows with the same number, at about the same place
+```
+
+Pairs are a catalog too, with `batches`, `where`, `cone` and `crossmatch` with a third one. `how="left"` keeps rows without a
+neighbour. No pair is lost at the edges of files. The margin of a catalog makes that faster, and is not needed.
+
+`torchhats.match(ra, dec, other_ra, other_dec, arcsec)` does the same for tensors on any device, and
+`torchhats.separation` has the angle between places, with gradients.
 
 ## Training
 
 - `shuffle=True` takes the files in a random order, keeps `mix` groups of rows in memory (8 without it), and shuffles all
   of their rows. Each loop is another epoch with another order, and `set_epoch` starts at any of them again.
-- `share=(rank, world_size)` gives each GPU files of its own. Those have different numbers of rows, so the GPUs get
-  different numbers of batches: stop with the first one that has no more.
-- One thread reads ahead, and pyarrow unpacks on all cores. Where that is not enough,
-  `DataLoader(batches, batch_size=None, num_workers=4, multiprocessing_context="spawn")` works. `batch.to("cuda")` and
-  `pin_memory` do too.
-- `where=pyarrow.compute.field("ruwe") < 1.4` takes only some rows.
+- `share=(rank, world_size)` gives each GPU files of its own. `even=True` gives all of them the same number of rows, and
+  `steps=1000` the same number of batches, whatever the catalog has. Without these, stop with the first GPU that has no
+  more.
+- `torchhats.open(path, device="cuda")` sends each batch there. `library="jax"` and `library="numpy"` give arrays of these.
+  JAX needs `jax_enable_x64` for columns with 64 bits, and it is an error without it.
+- Some threads read ahead. Where that is not enough,
+  `DataLoader(batches, batch_size=None, num_workers=4, multiprocessing_context="spawn")` works.
 
 ## Missing values
 
@@ -40,31 +86,60 @@ Floats are NaN where the file has no value. Whole numbers have nothing like that
 `fill` takes the name `"lightcurve.g_flux"`. Days and times are whole numbers since 1970 in the unit of the file. Texts are
 lists of `str`.
 
+## Write
+
+```python
+torchhats.write("my_catalog", {"id": ids, "ra": ra, "dec": dec, "embedding": vectors, "curve": ragged}, index="id")
+torchhats.write("brighter", (change(batch) for batch in catalog.batches(100_000)))  # does not need to fit in memory
+torchhats.write("pairs", gaia.crossmatch(ztf, "ztf"))
+```
+
+It makes a collection with a margin and indexes, which LSDB and hats open too.
+
 ## Speed
 
-On 4 threads of a 2.3 GHz Xeon, with the files in the memory of the system, in milliseconds:
+With 4 cores of a 2.1 GHz Xeon, and the files in the memory of the system. Each time is the median of several runs after
+the first one, in milliseconds. LSDB 0.12 finds the same rows, but not all of the same pairs:
 
-| | pyarrow reads a table | batches of 4096 | in random order |
-| --- | ---: | ---: | ---: |
-| 726,621 stars of Gaia DR3, 8 columns | 26 | 126 | 180 |
-| 144,360 light curves of Gaia DR4, 2.6 million epochs, 3 columns | 106 | 128 | 217 |
+| | LSDB | torchhats |
+| --- | ---: | ---: |
+| 2,057,032 stars of Gaia DR3, 8 columns, as tensors | 207 | 133 |
+| the same in random order. LSDB gives whole files, and torchhats batches of 4096 | 337 | 301 |
+| 962,130 light curves of Gaia DR4, as tensors | 537 | 301 |
+| the same in random order | 858 | 605 |
+| a circle of 0.5° in Gaia DR3, 2523 stars | 156 | 30 |
+| a box, 2792 stars | 124 | 17 |
+| a polygon, 5495 stars | 138 | 38 |
+| a MOC, 1301 stars | 153 | 15 |
+| Gaia DR3 (2.1 million) and ZTF DR22 (3.0 million), nearest within 1″ | 771 | 523 |
+| write 2,057,032 stars, with a margin | 5288 | 769 |
+
+The first crossmatch in a process takes LSDB 8.6 s, because it compiles code then, and torchhats 0.6 s. LSDB calculates in
+the type of the columns, and ZTF has its places with 32 bits, which are only good for some hundredths of an arcsecond. Of its
+91,764 stars there, 7224 did not get the nearest object. torchhats calculates with 64 bits, and all of its 91,766 stars got
+the one that a tree of SciPy finds.
 
 Circles on the sky from data.lsdb.io, once each, in seconds with the opening. The rows have the same ids:
 
-| | lsdb 0.12 | torchhats |
+| | LSDB | torchhats |
 | --- | ---: | ---: |
-| 28 stars of Gaia DR3 | 7.9 | 1.6 |
-| 1168 objects of ZTF DR22, without their curves | 11.7 | 2.7 |
-| 72 light curves of Gaia DR4 | 40.9 | 3.4 |
+| 97 stars of Gaia DR3 | 7.6 | 1.4 to 2.6 |
+| 858 objects of ZTF DR22, without their curves | 15.6 | 1.8 to 2.5 |
+| 390 light curves of Gaia DR4 | 18.6 | 1.5 to 2.6 |
 
-Files of ZTF DR22 have all of their rows in one group, up to 750,000 with 2.4 GB, and pyarrow reads a column of a group as
-a whole. So a few light curves of ZTF from a server take minutes, and shuffled batches of it need `mix=1` and much memory.
+Files of ZTF DR22 have all of their rows in one group, up to 750,000 with 2.4 GB, and no index of pages. So a column of it is
+read as a whole, and shuffled batches of it need `mix=1` and much memory.
 
-## What it leaves to others
+## What LSDB does and this does not
 
-lsdb matches catalogs with each other and has their margins and indexes. A circle here has the rows that are in it, and
-needs no margin.
+[LSDB](https://docs.lsdb.io) spreads work over many machines with Dask, and has data frames of pandas. It joins through
+association catalogs, joins by the nearest time (`merge_asof`), puts catalogs behind each other (`concat`), and draws maps.
+Its crossmatch also knows `how="outer"`. Here, the rows of the second catalog without a partner are
+`ztf.crossmatch(gaia, "gaia", how="left").where(pc.field("gaia.source_id").is_null())`. A function for each file is a loop
+over `catalog[i].read()`.
 
 ## Develop
 
-    pip install -e '.[test]' && pytest && ruff check . && ruff format --check .
+    pip install -e '.[test]' && pytest -n 4 && ruff check . && ruff format --check .
+
+`bench/compare.py` makes the first table above.

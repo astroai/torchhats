@@ -175,6 +175,27 @@ def test_plain_files_and_other_places(tmp_path, table):
         torchhats.open(files[0]).cone(0, 0, 1)
 
 
+def test_a_damaged_list_of_parts(tmp_path):
+    (tmp_path / "hats.properties").write_text("hats_col_ra=ra\n")
+    for text, message in (
+        ("Norder,Npix\n0,1\n0,1\n", "come twice"),
+        ("Norder,Npix\n1,5\n0,1\n", "come twice"),
+        ("Norder,Npix\n0,12\n", "not there"),
+        ("Norder,Npix\n30,12\n", "not there"),
+        ("Norder,Npix\n0\n", "damaged"),
+        ("Norder,Npix\n0,a\n", "damaged"),
+        ("Order,Npix\n0,1\n", "damaged"),
+    ):
+        (tmp_path / "partition_info.csv").write_text(text)
+        with pytest.raises(ValueError, match=message):
+            torchhats.open(tmp_path)
+    (tmp_path / "partition_info.csv").write_text("Norder, Npix, num_rows\n1, 3, 7\n0, 1, 5\n")
+    assert [(part.order, part.pixel) for part in torchhats.open(tmp_path).parts] == [(1, 3), (0, 1)]
+    (tmp_path / "partition_info.csv").unlink()
+    with pytest.raises(FileNotFoundError, match="partition_info"):
+        torchhats.open(tmp_path)
+
+
 def test_an_error_in_the_thread_and_a_loop_that_ends_early(tmp_path, table):
     pq.write_table(table, tmp_path / "a.parquet", row_group_size=100)
     catalog = torchhats.open(tmp_path / "a.parquet")

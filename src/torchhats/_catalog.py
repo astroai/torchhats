@@ -20,6 +20,7 @@ import torch
 from torch.utils.data import IterableDataset, get_worker_info
 
 from . import _sky
+from ._files import again, texts
 from ._read import File, Part, Reader, Sky
 from ._tensors import batch_of, joined
 
@@ -56,20 +57,14 @@ def open(path, library="torch", device=None, *, storage_options=None):
     root = root.rstrip("/")
     if root.endswith((".parquet", ".pq", ".parq")):
         return Catalog(files, [Part(root)], **how)
-    collection = _properties(files, f"{root}/collection.properties")
+    (text,) = texts(files, [f"{root}/collection.properties"])
+    collection = _pairs_in(text) if text else None
     main = f"{root}/{collection['hats_primary_table_url'].strip('/')}" if collection else root
     made = _hats(files, main, collection or {}, how)
     if made is None:
         raise FileNotFoundError(f"{path} is no catalog of HATS: it has no hats.properties")
     made._collection = root if collection else None
     return made
-
-
-def _properties(files, place):
-    try:
-        return _pairs_in(files.cat_file(place))
-    except FileNotFoundError:
-        return None
 
 
 def _pairs_in(text):
@@ -80,24 +75,38 @@ def _pairs_in(text):
 
 def _hats(files, root, collection, how):
     places = [f"{root}/{name}" for name in ("hats.properties", "properties", "partition_info.csv")]
-    # All at once, because each trip to a server takes time.
-    found = files.cat(places, on_error="return")
-    texts = [None if isinstance(found.get(place), (Exception, type(None))) else found[place] for place in places]
-    if texts[0] is None and texts[1] is None:
+    new, old, rows = texts(files, places)
+    if new is None and old is None:
         return None
-    if texts[2] is None:
+    if rows is None:
         raise FileNotFoundError(f"{places[2]} is not there, so nobody knows the parts of the catalog")
-    properties = collection | _pairs_in(texts[1] if texts[0] is None else texts[0])
-    text = texts[2].decode()
+    properties = collection | _pairs_in(old if new is None else new)
     suffix = properties.get("hats_npix_suffix", ".parquet")
     parts = []
-    for row in csv.DictReader(io.StringIO(text), skipinitialspace=True):
-        order, pixel = int(row["Norder"]), int(row["Npix"])
+    for order, pixel in _cells_in(rows, places[2]):
         place = f"{root}/dataset/Norder={order}/Dir={pixel // 10000 * 10000}/Npix={pixel}"
         if suffix != "/":
             place += suffix
         parts.append(Part(place, order, pixel, suffix == "/", properties.get("dataproduct_type") == "margin"))
     return Catalog(files, parts, properties, **how)
+
+
+def _cells_in(rows, place):
+    """The order and the pixel of each part that a list has."""
+    try:
+        rows = csv.DictReader(io.StringIO(rows.decode()), skipinitialspace=True)
+        cells = [(int(row["Norder"]), int(row["Npix"])) for row in rows]
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"{place} is damaged: it has no Norder and Npix for each part") from error
+    if any(not (0 <= order <= _sky.FINEST and 0 <= pixel < 12 << 2 * order) for order, pixel in cells):
+        raise ValueError(f"{place} is damaged: it has pixels that are not there")
+    starts, stops = (
+        np.array([pixel + i << 2 * (_sky.FINEST - order) for order, pixel in cells], np.int64) for i in (0, 1)
+    )
+    along = np.argsort(starts)
+    if (starts[along][1:] < stops[along][:-1]).any():
+        raise ValueError(f"{place} is damaged: two parts have the same place on the sky, so rows would come twice")
+    return cells
 
 
 class Catalog:
@@ -117,6 +126,8 @@ class Catalog:
         self._collection = None
         self._regions, self._where = (), None
         self._is_whole = True
+        # It says what the columns are, also after a search that leaves no parts.
+        self._example = parts[0] if parts else None
         self._sizes = self._margin = None
 
     def _with(self, **changes):
@@ -135,9 +146,12 @@ class Catalog:
     @property
     def schema(self):
         """The columns and their types, as Arrow has them."""
-        if not self.parts:
-            raise ValueError("no part of the catalog is there")
-        return self._reader(self.parts[0]).schema
+        return self._any_reader().schema
+
+    def _any_reader(self):
+        if self._example is None:
+            raise ValueError("the catalog has no parts at all, so nobody knows its columns")
+        return self._reader(self._example)
 
     def __getitem__(self, i):
         """The same catalog with some of its parts only."""
@@ -178,7 +192,7 @@ class Catalog:
 
     def pixels(self, order, pixels):
         """The rows within some pixels of HEALPix, in the nested order. `torchhats.pixels` has their numbers."""
-        pixels = np.unique(np.asarray(pixels, np.int64))
+        pixels = _sky.distinct(np.asarray(pixels, np.int64))
         if len(pixels) and not (0 <= pixels[0] and pixels[-1] < 12 << 2 * order):
             raise ValueError(f"the order {order} has pixels from 0 to {(12 << 2 * order) - 1}")
         return self.search(_sky.Ranges(_sky.ranges_of(order, pixels)))
@@ -200,7 +214,7 @@ class Catalog:
             )
         wanted = pc.field(column).isin(pa.array(np.asarray(values).ravel().tolist()))
         root = f"{self._collection}/{indexes[column]}/dataset"
-        about = pq.read_metadata(pa.BufferReader(self._files.cat_file(f"{root}/_metadata")))
+        about = pq.read_metadata(pa.BufferReader(again(lambda: self._files.cat_file(f"{root}/_metadata"))))
         groups = File.groups_of(about, about.schema.to_arrow_schema(), wanted)
         places = dict.fromkeys(about.row_group(group).column(0).file_path for group in groups)
         index = Catalog(self._files, [Part(f"{root}/{place}") for place in places]).where(wanted)
@@ -209,7 +223,7 @@ class Catalog:
         if found is None or not found.num_rows:
             ranges = np.empty((0, 2), np.int64)
         elif has_places:
-            pixels = np.unique(found[0].to_numpy())
+            pixels = _sky.distinct(found[0].to_numpy())
             ranges = self._sky.fine(np.stack([pixels, pixels + 1], -1))
         else:
             ranges = np.concatenate(
@@ -270,17 +284,10 @@ class Catalog:
 
     def _pixels(self):
         """The pixels of the finest order in which the rows are."""
-        names = self._sky.finest(self.schema.names) if self.parts else []
-        return (
-            self._sky.pixels(self.table(names or [self._sky.ra, self._sky.dec]))
-            if self.parts
-            else np.empty(0, np.int64)
-        )
+        return self._sky.pixels(self.table(self._sky.finest(self.schema.names) or [self._sky.ra, self._sky.dec]))
 
     def _nothing(self, columns):
-        if not self.parts:
-            raise ValueError("no part of the catalog is there")
-        return self._reader(self.parts[0]).nothing(columns)
+        return self._any_reader().nothing(columns)
 
     def read(self, columns=None, *, where=None, fill=None):
         """All rows as one `Batch`, for what fits in memory. The arguments are those of `batches`."""

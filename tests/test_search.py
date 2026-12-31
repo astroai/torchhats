@@ -12,7 +12,7 @@ from torchhats._read import File, Reader
 
 
 def ids(catalog, name="id"):
-    return sorted(catalog.read([name])[name].tolist()) if catalog.parts else []
+    return sorted(catalog.read([name])[name].tolist())
 
 
 def regions(random):
@@ -35,7 +35,7 @@ def test_regions(catalog, table, pages_only):
         some = catalog.search(region)
         wanted = np.sort(known[region.has(ra, dec)]).tolist()
         assert ids(some) == wanted
-        assert some.count() == len(wanted) and some.read(["mag"]).rows == len(wanted) if some.parts else not wanted
+        assert some.count() == len(wanted) == some.read(["mag"]).rows
         opened += len(some.parts)
     assert opened < 30 * len(catalog.parts) / 3
 
@@ -147,10 +147,10 @@ def test_catalogs_without_rows(catalog):
     assert batch.rows == 0 and list(batch) == catalog.schema.names and batch["ra"].dtype.is_floating_point
     assert len(batch["mag"]) == 0 and list(none.batches(10)) == []
     assert none.table(["id"]).num_rows == 0 == none.count()
-    away = catalog[:1].cone(0, -10, 0.001)
-    if not away.parts:
-        with pytest.raises(ValueError, match="no part"):
-            away.read()
+    # A place without any files, too.
+    away = catalog.cone(0, -10, 1)[:0].box((0, 1))
+    assert away.parts == [] and away.count() == 0 and list(away.batches(10)) == []
+    assert list(away.read(["mag", "id"])) == ["mag", "id"] and away.table().schema.names == catalog.schema.names
 
 
 def test_find(tmp_path, table):

@@ -108,7 +108,7 @@ class Pairs(Catalog):
                 self._near = _sky.Ranges(self._everything_near(right._pixels()))
                 self.left = left.search(self._near)
         super().__init__(left._files, self.left.parts, left.properties, left._library, left._device)
-        self._collection, self._is_whole = left._collection, False
+        self._collection, self._is_whole, self._example = left._collection, False, left._example
 
     def _everything_near(self, pixels=None):
         """Ranges of all places from which a part of the second catalog, or one of its rows, is not too far."""
@@ -177,10 +177,10 @@ def _cells(pixels, radius):
     """An order, and the pixels of it that have some pixels of the finest order. Everything within a radius of them is in
     these cells and those around them. They are as fine as that allows, but not very many."""
     order = max(_sky.order_for(radius), 0)
-    cells = np.unique(pixels >> 2 * (_sky.FINEST - order))
+    cells = _sky.distinct(pixels >> 2 * (_sky.FINEST - order))
     while len(cells) > _CELLS and order:
         order -= 1
-        cells = np.unique(cells >> 2)
+        cells = _sky.distinct(cells >> 2)
     return order, cells
 
 
@@ -271,9 +271,7 @@ class _PairReader:
     def _other(self):
         """Any part of the second catalog, for its columns."""
         if self._sample is None:
-            if not self._pairs._others:
-                raise ValueError("no part of the second catalog is there")
-            self._sample = self._pairs.right._reader(self._pairs._others[0])
+            self._sample = self._pairs.right._any_reader()
         return self._sample
 
     @property

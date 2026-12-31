@@ -152,34 +152,37 @@ def test_a_damaged_index(written):
 
 
 class Server(http.server.BaseHTTPRequestHandler):
-    """Sends a file, and knows ranges if `has_ranges`."""
+    """Sends files, and knows ranges if `has_ranges`. `says` has an answer for the first request of each file."""
 
     protocol_version = "HTTP/1.1"
-    data, has_ranges, asked = b"", True, []
+    files, says, missing, has_ranges, asked = {}, None, 404, True, []
 
     def do_HEAD(self):
         self.do_GET()
 
     def do_GET(self):
-        start, stop, code = 0, len(self.data), 200
-        if self.path != "/a.parquet":
-            self.send_error(404)
+        if self.says and self.path not in [path for _, path, *_ in self.asked]:
+            self.asked.append((self.command, self.path, 0, 0))
+            self.send_error(self.says)
             return
+        if self.path not in self.files:
+            self.send_error(self.missing)
+            return
+        data = self.files[self.path]
+        start, stop, code = 0, len(data), 200
         wanted = self.headers.get("Range")
         if wanted and self.has_ranges:
             first, last = wanted.removeprefix("bytes=").split("-")
-            start, stop = (
-                (int(first), int(last or len(self.data) - 1) + 1) if first else (max(stop - int(last), 0), stop)
-            )
-            stop, code = min(stop, len(self.data)), 206
-        self.asked.append((self.command, start, stop))
+            start, stop = (int(first), int(last or len(data) - 1) + 1) if first else (max(stop - int(last), 0), stop)
+            stop, code = min(stop, len(data)), 206
+        self.asked.append((self.command, self.path, start, stop))
         self.send_response(code)
         self.send_header("Content-Length", str(stop - start))
         if code == 206:
-            self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{len(self.data)}")
+            self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{len(data)}")
         self.end_headers()
         if self.command == "GET":
-            self.wfile.write(self.data[start:stop])
+            self.wfile.write(data[start:stop])
 
     def log_message(self, *args):
         pass
@@ -190,7 +193,7 @@ def server(tmp_path):
     kind = type("Mine", (Server,), {"asked": []})
     made = http.server.ThreadingHTTPServer(("127.0.0.1", 0), kind)
     threading.Thread(target=made.serve_forever, daemon=True).start()
-    kind.address = f"http://127.0.0.1:{made.server_port}/a.parquet"
+    kind.address = f"http://127.0.0.1:{made.server_port}"
     yield kind
     made.shutdown()
     made.server_close()
@@ -211,8 +214,8 @@ def test_servers(server, large, has_ranges, monkeypatch):
     pytest.importorskip("aiohttp")
     monkeypatch.setattr(_files, "_END", 1 << 14)
     table, place = large
-    server.data, server.has_ranges = place.read_bytes(), has_ranges
-    catalog = torchhats.open(server.address)
+    server.files, server.has_ranges = {"/a.parquet": place.read_bytes()}, has_ranges
+    catalog = torchhats.open(f"{server.address}/a.parquet")
     assert not server.asked
     if not has_ranges:
         # Each request would send the whole file again, so it comes once.
@@ -225,7 +228,7 @@ def test_servers(server, large, has_ranges, monkeypatch):
     found = catalog.read(["id", "x"], where=pc.field("id").isin([7, 100_000]))
     assert found["id"].tolist() == [7, 100_000] and found["x"].tolist() == table["x"].take([7, 100_000]).to_pylist()
     # The end, the ids, and the pages of two rows. The second column does not come as a whole.
-    assert sum(stop - start for _, start, stop in server.asked) < 1_600_000 + 400_000
+    assert sum(stop - start for *_, start, stop in server.asked) < 1_600_000 + 400_000
 
 
 def test_a_server_that_stops(server, large, monkeypatch):
@@ -233,11 +236,28 @@ def test_a_server_that_stops(server, large, monkeypatch):
     pytest.importorskip("aiohttp")
     table, place = large
     data = place.read_bytes()
-    server.data = data[:1000] + data[-20_000:]
+    server.files = {"/a.parquet": data[:1000] + data[-20_000:]}
     monkeypatch.setattr(_files, "_END", 1 << 14)
     monkeypatch.setattr("time.sleep", lambda _: None)
     with pytest.raises((OSError, ValueError, pa.ArrowException)):
-        torchhats.open(server.address).read(["id", "x"])
+        torchhats.open(f"{server.address}/a.parquet").read(["id", "x"])
+
+
+@pytest.mark.parametrize("says", [None, 503, 429, 500, 403])
+def test_a_catalog_on_a_server_that_has_bad_moments(server, files, table, says, monkeypatch):
+    """What it says once is asked again. What it always says about files that are not there is not."""
+    pytest.importorskip("aiohttp")
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    server.files = {f"/{place.relative_to(files)}": place.read_bytes() for place in files.rglob("*") if place.is_file()}
+    if says == 403:
+        # Servers that do not let one list files say this of those that are not there.
+        server.missing = 403
+    else:
+        server.says = says
+    some = torchhats.open(server.address).cone(0, -10, 0.05).read(["id"])
+    assert sorted(some["id"].tolist()) == sorted(torchhats.open(files).cone(0, -10, 0.05).read(["id"])["id"].tolist())
+    with pytest.raises(FileNotFoundError if says != 403 else Exception, match="hats.properties|403"):
+        torchhats.open(f"{server.address}/other")
 
 
 def test_requests_that_fail_at_first(monkeypatch):
@@ -250,9 +270,9 @@ def test_requests_that_fail_at_first(monkeypatch):
             raise OSError("the network is away")
         return b"a"
 
-    assert _files._again(ask) == b"a" and len(tries) == 3
+    assert _files.again(ask) == b"a" and len(tries) == 3
     with pytest.raises(FileNotFoundError):
-        _files._again(lambda: open("/there/is/nothing"))
+        _files.again(lambda: open("/there/is/nothing"))
 
 
 def test_files_that_are_none(tmp_path):

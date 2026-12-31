@@ -2,6 +2,7 @@
 
 import io
 import time
+from functools import partial
 
 import pyarrow as pa
 
@@ -48,13 +49,13 @@ class Far:
 
     def __init__(self, files, place):
         self._files, self._place = files, place
-        end = _again(lambda: files.cat_file(place, start=-_END))
+        end = again(lambda: files.cat_file(place, start=-_END))
         self._end = memoryview(end)
         # A server that knows no ranges sends the whole file, and small files are shorter than what was asked for.
         self._size = len(end) if len(end) != _END else None
         size = _footer_size(self._end[-8:])
         if size + 8 > len(end):
-            self._end = memoryview(_again(lambda: files.cat_file(place, start=-size - 8)))
+            self._end = memoryview(again(lambda: files.cat_file(place, start=-size - 8)))
             if len(self._end) != size + 8:
                 raise OSError(f"{place} is no file of Parquet, or a damaged one")
 
@@ -91,7 +92,7 @@ class Far:
                 pieces.append([start, stop, [i]])
         parts = [(at, min(at + _LONGEST, stop)) for start, stop, _ in pieces for at in range(start, stop, _LONGEST)]
         if parts:
-            data = iter(_again(lambda: self._ask(parts)))
+            data = iter(again(lambda: self._ask(parts)))
         for start, stop, some in pieces:
             whole = [next(data) for _ in range(start, stop, _LONGEST)]
             whole = memoryview(whole[0] if len(whole) == 1 else b"".join(whole))
@@ -145,14 +146,42 @@ def _footer_size(end):
     return int.from_bytes(end[:4], "little")
 
 
-def _again(ask):
+def again(ask):
     """What `ask` returns, which can take some tries over a network."""
     for wait in (0.2, 1.0, None):
         try:
             return ask()
         except (FileNotFoundError, PermissionError, NotImplementedError, TypeError):
             raise
-        except Exception:
-            if wait is None:
+        except Exception as error:
+            if wait is None or _is_final(error):
                 raise
             time.sleep(wait)
+
+
+def _is_final(error):
+    """Whether a server of the web will say the same again, for example that nobody may read a file."""
+    code = getattr(error, "status", None)
+    return isinstance(code, int) and 400 <= code < 500 and code not in (408, 425, 429)
+
+
+def texts(files, places):
+    """The bytes of some small files, with one trip for all, and None for those that are not there."""
+    found = files.cat(places, on_error="return")
+    made, refused = [], None
+    for place in places:
+        text = found.get(place)
+        if isinstance(text, Exception) and not isinstance(text, FileNotFoundError):
+            try:
+                text = again(partial(files.cat_file, place))
+            except FileNotFoundError:
+                text = None
+            except Exception as error:
+                if not isinstance(error, PermissionError) and not _is_final(error):
+                    raise
+                # Some servers say this of files that are not there. It is an error if they say it of all.
+                text, refused = None, error
+        made.append(text if isinstance(text, bytes) else None)
+    if refused is not None and not any(made):
+        raise refused
+    return made

@@ -259,6 +259,20 @@ def test_wrong_pairs(left, right, tmp_path, table):
     pq.write_table(table, tmp_path / "a.parquet")
     with pytest.raises(ValueError, match="only catalogs of HATS"):
         torchhats.open(tmp_path / "a.parquet").crossmatch(right, "other")
-    away = left.cone(200, 80, 0.0001).crossmatch(right, "other")
-    if away.parts:
-        assert away.count() == 0 and away.read(["id", "other.mag"]).rows == 0
+
+
+def test_catalogs_without_pairs(left, right):
+    nobody = left.cone(200, 80, 0.0001)
+    for pairs in (
+        nobody.crossmatch(right, "other"),
+        nobody[:0].crossmatch(right, "other"),
+        left.crossmatch(right[:0], "other"),
+        left.crossmatch(right.where(pc.field("ra") > 400), "other", lists=True),
+        left.crossmatch(right[:0], "other", lists=True)[:0],
+    ):
+        assert pairs.count() == 0 and list(pairs.batches(10, ["id"])) == []
+        batch = pairs.read(["id", "other.mag", "other._dist_arcsec"])
+        assert batch.rows == 0 and list(batch) == ["id", "other.mag", "other._dist_arcsec"]
+        assert pairs.table().schema.names == pairs.schema.names
+    alone = left.crossmatch(right[:0], "other", how="left").read(["id", "other.mag"])
+    assert alone.rows == left.count() and not alone.valid("other.mag").any()
