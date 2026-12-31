@@ -288,6 +288,16 @@ def _spread(starts, stops):
     return np.arange(ends[-1] if len(ends) else 0) + np.repeat(starts - ends + counts, counts)
 
 
+def joins(kind):
+    """Whether `joined_tables` can put parts of a column of this type together."""
+    if pa.types.is_struct(kind):
+        return all(joins(field.type) for field in kind)
+    if pa.types.is_list(kind) or pa.types.is_large_list(kind):
+        return joins(kind.value_type)
+    # Maps are not, and lists of a fixed size only if they have one number at each place.
+    return not pa.types.is_nested(kind) or pa.types.is_fixed_size_list(kind) and not pa.types.is_nested(kind.value_type)
+
+
 def joined_tables(tables):
     """One table from several with the same rows, which can have different parts of the same column."""
     columns = {}

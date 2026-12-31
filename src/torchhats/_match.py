@@ -4,6 +4,8 @@ from typing import NamedTuple
 
 import torch
 
+from ._sky import degrees
+
 _ARCSEC = 3600.0
 # Pairs that are compared at once, for the memory.
 _AT_ONCE = 1 << 24
@@ -23,9 +25,8 @@ def _vectors(ra, dec):
 
 
 def _places(ra, dec, device=None):
-    # With the type, because floats of Python become 32 bits otherwise, and those are only good for 0.1 arcseconds.
-    ra = torch.as_tensor(ra, dtype=torch.float64, device=device)
-    return _vectors(ra, torch.as_tensor(dec, dtype=torch.float64, device=ra.device))
+    ra = degrees(ra, device)
+    return _vectors(ra, degrees(dec, ra.device))
 
 
 def separation(ra, dec, other_ra, other_dec):
@@ -96,7 +97,8 @@ def _pairs(here, there, arcsec, beyond):
     found = []
     for x_is_high in (False, True):
         for y_is_high in (False, True):
-            is_new = torch.ones(len(here), dtype=torch.bool, device=device)
+            # Places that are NaN have no neighbours.
+            is_new = here[:, 0].isfinite()
             if x_is_high:
                 is_new &= high[:, 0] > low[:, 0]
             if y_is_high:

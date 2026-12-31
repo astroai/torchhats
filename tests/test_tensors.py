@@ -1,0 +1,159 @@
+import pickle
+
+import numpy as np
+import pyarrow as pa
+import pytest
+import torch
+
+from torchhats import Batch, Ragged
+from torchhats._tensors import batch_of, joined
+
+
+def lists(dtype=torch.float64):
+    values = {"time": torch.arange(6, dtype=dtype), "band": list("grggrr")}
+    return Ragged(values, torch.tensor([0, 2, 2, 6]))
+
+
+def test_ragged():
+    lists = Ragged(torch.arange(1, 7), torch.tensor([0, 2, 2, 6]))
+    padded, is_there = lists.padded()
+    assert padded.tolist() == [[1, 2, 0, 0], [0, 0, 0, 0], [3, 4, 5, 6]]
+    assert is_there.sum(1).tolist() == [2, 0, 4] == lists.lengths.tolist()
+    assert lists.padded(1, fill=-1)[0].tolist() == [[1], [-1], [3]]
+    assert lists[1:][1].tolist() == [3, 4, 5, 6] == lists[-1].tolist()
+    assert [part.tolist() for part in lists.to_nested().unbind()] == [[1, 2], [], [3, 4, 5, 6]]
+    for wrong in (3, slice(0, 3, 2)):
+        with pytest.raises(IndexError):
+            lists[wrong]
+
+
+def test_some_lists():
+    some = lists().take([2, 0, 2, 1])
+    assert some.offsets.tolist() == [0, 4, 6, 10, 10]
+    assert some.values["time"].tolist() == [2, 3, 4, 5, 0, 1, 2, 3, 4, 5]
+    assert "".join(some.values["band"]) == "ggrrgrggrr"
+    assert len(some.take([])) == 0
+    assert some.take(torch.tensor([False, True, False, True])).offsets.tolist() == [0, 2, 2]
+    with pytest.raises(TypeError, match="texts"):
+        lists().padded()
+
+
+def test_a_number_for_each_list():
+    values = torch.tensor([1.0, 5.0, float("nan"), 2.0, 4.0, 3.0], dtype=torch.float64, requires_grad=True)
+    lists = Ragged(values, torch.tensor([0, 2, 2, 6, 6]))
+    nan = float("nan")
+    for how, wanted in (
+        ("sum", [6, 0, 9, 0]),
+        ("mean", [3, nan, 3, nan]),
+        ("min", [1, nan, 2, nan]),
+        ("max", [5, nan, 4, nan]),
+    ):
+        assert np.array_equal(lists.reduce(how).detach(), np.array(wanted, float), equal_nan=True)
+    lists.reduce("mean")[[0, 2]].sum().backward()
+    assert values.grad.tolist() == [0.5, 0.5, 0, 1 / 3, 1 / 3, 1 / 3]
+    whole = Ragged(torch.tensor([1, 2, 200], dtype=torch.uint8), torch.tensor([0, 1, 3]))
+    assert whole.reduce("sum").tolist() == [1, 202] and whole.reduce("mean").tolist() == [1, 101]
+    with pytest.raises(ValueError, match="how is one of"):
+        lists.reduce("median")
+
+
+@pytest.mark.parametrize("rows", [10, 70_000])
+def test_batches_together_and_apart(rows):
+    """Few rows go another way than many."""
+    random = np.random.default_rng(0)
+    offsets = np.append(0, np.cumsum(random.integers(0, 4, rows)))
+    count = offsets[-1]
+    curve = [pa.ListArray.from_arrays(offsets.astype("i4"), pa.array(random.normal(size=count))) for _ in range(2)]
+    table = pa.table(
+        {
+            "id": np.arange(rows),
+            "x": pa.array(random.normal(size=rows), mask=random.random(rows) < 0.2),
+            "name": [str(i) for i in range(rows)],
+            "curve": pa.StructArray.from_arrays(curve, ["a", "b"]),
+        }
+    )
+    whole = batch_of(table).in_library("torch")
+    parts = [batch_of(table.slice(start, 3 + rows // 7)) for start in range(0, rows, 3 + rows // 7)]
+    # A batch in which nothing is missing knows nothing about that.
+    parts[0]._valid.clear()
+    parts[0]["x"][:] = 1
+    some = torch.from_numpy(random.permutation(rows))
+    found = joined(parts).take(some).in_library("torch")
+    first = parts[0].rows
+    assert torch.equal(found["id"], some) and found["name"] == [str(i) for i in some.tolist()]
+    is_first = some < first
+    assert found.valid("x")[is_first].all() and torch.equal(
+        found.valid("x")[~is_first], whole.valid("x")[some][~is_first]
+    )
+    wanted = whole["curve"].take(some)
+    for name in "ab":
+        assert torch.equal(found["curve"].values[name], wanted.values[name])
+        i = rows // 2
+        assert found["curve"][i][name].tolist() == table["curve"][some[i].item()][name].as_py()
+    assert torch.equal(found["curve"].offsets, wanted.offsets)
+
+
+def small():
+    columns = {"a": torch.arange(3), "b": torch.tensor([1.0, 2, 3]).double(), "c": ["x", "y", "z"], "d": lists()}
+    return Batch(columns, {"b": torch.tensor([True, False, True])})
+
+
+def test_other_places():
+    batch = small().to("meta")
+    assert batch["a"].is_meta and batch["d"].values["time"].is_meta and batch.valid("b").is_meta
+    assert batch["c"] == ["x", "y", "z"] and batch["d"].values["band"] == list("grggrr")
+    half = small()["d"].to("cpu", torch.float32)
+    assert half.values["time"].dtype == torch.float32
+    again = pickle.loads(pickle.dumps(small()))
+    assert (
+        type(again) is Batch
+        and torch.equal(again["a"], small()["a"])
+        and again.valid("b").tolist() == [True, False, True]
+    )
+    assert again["d"][2]["time"].tolist() == [2, 3, 4, 5]
+
+
+def test_valid():
+    batch = small()
+    assert batch.take(batch.valid("b"))["c"] == ["x", "z"] and batch.take([]).rows == 0
+    assert batch.valid("a").all() and batch.rows == 3 and Batch().rows == 0
+    with pytest.raises(TypeError, match="no single numbers"):
+        batch.valid("c")
+    with pytest.raises(KeyError):
+        batch.valid("nothing")
+
+
+def test_numpy():
+    batch = small().in_library("numpy")
+    assert (
+        type(batch["a"]) is np.ndarray and batch.valid("b").tolist() == [True, False, True] and batch.valid("a").all()
+    )
+    assert type(batch["d"].values["time"]) is np.ndarray and type(batch["d"].offsets) is np.ndarray
+    padded, is_there = Ragged(torch.arange(3), torch.tensor([0, 1, 3]), "numpy").padded()
+    assert padded.tolist() == [[0, 0], [1, 2]] and type(is_there) is np.ndarray
+
+
+def test_jax():
+    jax = pytest.importorskip("jax")
+    batch = small()
+    with pytest.raises(TypeError, match="jax_enable_x64"):
+        batch.in_library("jax")
+    one = Batch({"x": torch.tensor([1.0, 2.0]), "l": Ragged(torch.tensor([1.0, 2, 3]), torch.tensor([0, 1, 3]))})
+    made = one.in_library("jax")
+    assert isinstance(made["x"], jax.Array) and made["x"].dtype == "float32" and made.valid("x").all()
+    assert made["l"].reduce("sum").tolist() == [1, 5] and made["l"].lengths.tolist() == [1, 2]
+    with jax.enable_x64(True):
+        made = batch.in_library("jax", jax.devices()[0])
+        assert made["a"].dtype == "int64" and made["b"].dtype == "float64"
+
+
+def test_wrong_fills():
+    table = pa.table(
+        {"a": pa.array([1, None], pa.int8()), "b": pa.array([1.0, None], pa.float16()), "c": pa.array([True, None])}
+    )
+    batch = batch_of(table, {"a": -1, "c": False})
+    assert batch["a"].tolist() == [1, -1] and batch["b"].isnan().tolist() == [False, True]
+    assert batch["c"].tolist() == [True, False] and batch.valid("c").tolist() == [True, False]
+    for wrong in (300, 1.5):
+        with pytest.raises(ValueError):
+            batch_of(table, {"a": wrong, "c": False})

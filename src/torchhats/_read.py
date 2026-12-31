@@ -8,7 +8,7 @@ import pyarrow.parquet as pq
 
 from . import _sky
 from ._files import Far, Near, Pieces
-from ._pages import Pages, joined_tables
+from ._pages import Pages, joined_tables, joins
 
 PIXEL = "_healpix_29"
 _ROW = "__row"
@@ -66,12 +66,10 @@ class File:
             return self._about.read_row_groups([], columns=names)
         if rows is not None and 2 * len(rows) <= self.metadata.row_group(group).num_rows:
             leaves = self.leaves(names)
-            if not self.is_small(group, names) and (pages := self.pages(group, leaves)):
-                try:
-                    return joined_tables(pages.read(group, leaves, rows))
-                except TypeError:
-                    # Lists of a kind whose parts cannot be put together, such as maps.
-                    pass
+            whole = {name if name in self.schema.names else name.split(".")[0] for name in names}
+            can_join = all(joins(self.schema.field(name).type) for name in whole)
+            if can_join and not self.is_small(group, names) and (pages := self.pages(group, leaves)):
+                return joined_tables(pages.read(group, leaves, rows))
         if self.is_near:
             source = self._source.file
         else:
@@ -84,9 +82,9 @@ class File:
 
     def groups(self, where):
         """The groups of rows that can have what `where` wants, by the least and largest numbers of their columns."""
-        if where is None:
-            return range(self.metadata.num_row_groups)
-        return self.groups_of(self.metadata, self.schema, where)
+        count = self.metadata.num_row_groups
+        groups = range(count) if where is None else self.groups_of(self.metadata, self.schema, where)
+        return [group for group in groups if self.metadata.row_group(group).num_rows]
 
     @staticmethod
     def groups_of(metadata, schema, where):

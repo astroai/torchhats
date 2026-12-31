@@ -37,6 +37,15 @@ def distances(one, other):
     return 2 * np.arcsin(np.clip(np.linalg.norm(one - other, axis=-1) / 2, 0, 1))
 
 
+def degrees(values, device=None):
+    """Numbers with 64 bits, as a tensor. Those of Python would have 32 otherwise, which are only good for 0.1
+    arcseconds."""
+    if isinstance(values, np.ndarray) and not values.flags.writeable:
+        # PyTorch warns about memory that nobody may change, such as that of Arrow.
+        values = values.copy()
+    return torch.as_tensor(values, dtype=torch.float64, device=device)
+
+
 def _every_other_bit(number):
     number = number & 0x5555555555555555
     for shift, mask in (
@@ -64,8 +73,8 @@ def pixels(order, ra, dec):
     """
     if not 0 <= order <= FINEST:
         raise ValueError(f"HEALPix has the orders from 0 to {FINEST}")
-    ra = torch.as_tensor(ra, dtype=torch.float64)
-    dec = torch.as_tensor(dec, dtype=torch.float64, device=ra.device)
+    ra = degrees(ra)
+    dec = degrees(dec, ra.device)
     side = 1 << order
     z = torch.sin(torch.deg2rad(dec))
     # In quarters of a circle, from 0 to 4. What is a little less than 0 can become 360 when it is rounded.
@@ -204,10 +213,26 @@ class Region:
         """Which pixels of several orders the region can touch."""
         found = np.zeros(len(pixels), bool)
         for order in np.unique(orders):
-            some = np.flatnonzero(orders == order)
-            some = some[self.may_touch(centers(order, pixels[some]), widest(order) * (1 + 1e-9) + 1e-12)]
-            found[some] = [len(self.ranges(int(order), pixel)) > 0 for pixel in pixels[some]]
+            rows = np.flatnonzero(orders == order)
+            some, last = pixels[rows], min(order + 10, FINEST)
+            while len(rows):
+                rows, some = self._near(order, some, rows)
+                # One with its middle in the region is certain. The others are cut until they are as fine as in `ranges`.
+                found[rows[self.may_touch(centers(order, some), 0.0)]] = True
+                is_open = ~found[rows]
+                rows, some = rows[is_open], some[is_open]
+                if order == last or widest(order) < self.size / 8:
+                    found[rows] = True
+                    break
+                order += 1
+                rows, some = np.repeat(rows, 4), (some[:, None] * 4 + np.arange(4)).ravel()
         return found
+
+    def _near(self, order, pixels, *more):
+        """Only the pixels that the region can touch."""
+        # A little more, because numbers are rounded.
+        is_near = self.may_touch(centers(order, pixels), widest(order) * (1 + 1e-9) + 1e-12)
+        return *(some[is_near] for some in more), pixels[is_near]
 
     def ranges(self, order, pixel):
         """The ranges of the finest order that the region can touch within one pixel. They can have some more pixels, but
@@ -215,8 +240,7 @@ class Region:
         pixels = np.array([pixel], np.int64)
         last = min(order + 10, FINEST)
         while True:
-            # A little more, because numbers are rounded.
-            pixels = pixels[self.may_touch(centers(order, pixels), widest(order) * (1 + 1e-9) + 1e-12)]
+            (pixels,) = self._near(order, pixels)
             if order == last or widest(order) < self.size / 8 or not len(pixels):
                 return ranges_of(order, pixels)
             order += 1
@@ -243,7 +267,7 @@ class Cone(Region):
 class Box(Region):
     """All places between two right ascensions and two declinations, in degrees. The edges belong to it."""
 
-    def __init__(self, ra, dec):
+    def __init__(self, ra=None, dec=None):
         (self.west, self.east), (self.south, self.north) = ra or (0, 360), dec or (-90, 90)
         _check([self.west, self.east], [self.south, self.north])
         if self.south > self.north:
@@ -253,8 +277,9 @@ class Box(Region):
         if self.west == self.east and not self.is_ring:
             raise ValueError("ra goes from one angle to another. For all of them, leave it out")
         width = 360 if self.is_ring else (self.east - self.west) % 360
-        narrow = np.cos(np.radians(max(abs(self.south), abs(self.north))))
-        self.size = float(np.radians(max(min(self.north - self.south, width * narrow), 0)))
+        # So far from the equator is it widest.
+        nearest = 0 if self.south <= 0 <= self.north else min(abs(self.south), abs(self.north))
+        self.size = float(np.radians(min(self.north - self.south, width * np.cos(np.radians(nearest)))))
 
     def may_touch(self, middles, radius):
         dec = np.degrees(np.arcsin(np.clip(middles[..., 2], -1, 1)))

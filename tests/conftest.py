@@ -64,9 +64,20 @@ def table():
     return made.sort_by("_healpix_29")
 
 
-@pytest.fixture(scope="session", params=[".parquet", "/"])
-def folder(request, table, tmp_path_factory):
-    return made_catalog(tmp_path_factory.mktemp("sky"), table, request.param, row_group_size=70)
+@pytest.fixture(scope="session")
+def files(table, tmp_path_factory):
+    return made_catalog(tmp_path_factory.mktemp("files"), table, row_group_size=70)
+
+
+@pytest.fixture(scope="session")
+def folders(table, tmp_path_factory):
+    """Each part has two files."""
+    return made_catalog(tmp_path_factory.mktemp("folders"), table, "/", row_group_size=70)
+
+
+@pytest.fixture(params=["files", "folders"])
+def folder(request):
+    return request.getfixturevalue(request.param)
 
 
 @pytest.fixture(scope="session")
@@ -74,6 +85,11 @@ def paged(table, tmp_path_factory):
     """The same rows in one group for each file, with an index of small pages."""
     how = {"write_page_index": True, "data_page_size": 300, "write_batch_size": 20}
     return made_catalog(tmp_path_factory.mktemp("paged"), table, **how)
+
+
+@pytest.fixture(params=["files", "folders", "paged"])
+def catalog(request):
+    return torchhats.open(request.getfixturevalue(request.param))
 
 
 @pytest.fixture

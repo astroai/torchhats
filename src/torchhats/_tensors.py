@@ -65,8 +65,8 @@ class Ragged:
         return _each(self._values, lambda values: self._give(values[first:last]), texts=True)
 
     def take(self, rows):
-        """Some of the lists, in any order. `rows` is a tensor of whole numbers."""
-        rows = torch.as_tensor(rows, device=self._offsets.device)
+        """Some of the lists, in any order. `rows` are whole numbers, or a truth value for each list."""
+        rows = _numbers_of(rows).to(self._offsets.device)
         starts = self._offsets[rows]
         counts = self._offsets[rows + 1] - starts
         offsets = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
@@ -189,7 +189,14 @@ def _taken(column, rows):
         return column.take(pa.array(rows.cpu().numpy()))
     if isinstance(column, list):
         return [column[i] for i in rows.tolist()]
-    return column.take(rows) if isinstance(column, Ragged) else column.index_select(0, rows)
+    return column.take(rows) if isinstance(column, Ragged) else column.index_select(0, rows.to(column.device))
+
+
+def _numbers_of(rows):
+    rows = torch.as_tensor(rows)
+    if rows.dtype == torch.bool:
+        return rows.nonzero()[:, 0]
+    return rows if len(rows) else rows.long()
 
 
 def given(column, library, device=None):
@@ -241,7 +248,8 @@ class Batch(dict):
         return Batch, (dict(self), self._valid)
 
     def take(self, rows):
-        """Some of the rows, in any order. `rows` is a tensor of whole numbers."""
+        """Some of the rows, in any order. `rows` are whole numbers, or a truth value for each row."""
+        rows = _numbers_of(rows)
         return self._change(lambda column: _taken(column, rows), len(rows) > _MANY)
 
     def part(self, start, stop):
@@ -386,7 +394,9 @@ def _numbers(array, name, fill):
                 f"Say what should be there with fill={{{name!r}: -1}}"
             )
         # An error if the type has no such number.
-        pa.scalar(np.float16(value) if pa.types.is_float16(array.type) else value, array.type)
+        made = pa.scalar(np.float16(value) if pa.types.is_float16(array.type) else value, array.type).as_py()
+        if pa.types.is_integer(array.type) and made != value:
+            raise ValueError(f"column {name} has the type {array.type}, which has no {value}")
     if pa.types.is_boolean(array.type):
         array = array if is_there is None else array.fill_null(value)
         return torch.from_numpy(array.to_numpy(zero_copy_only=False)), is_there

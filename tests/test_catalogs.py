@@ -124,18 +124,6 @@ def test_conditions_and_parts_of_columns(folder, table):
             catalog.read([wrong])
 
 
-def test_ragged():
-    lists = torchhats.Ragged(torch.arange(1, 7), torch.tensor([0, 2, 2, 6]))
-    padded, is_there = lists.padded()
-    assert padded.tolist() == [[1, 2, 0, 0], [0, 0, 0, 0], [3, 4, 5, 6]]
-    assert is_there.sum(1).tolist() == [2, 0, 4] == lists.lengths.tolist()
-    assert lists.padded(1, fill=-1)[0].tolist() == [[1], [-1], [3]]
-    assert lists[1:][1].tolist() == [3, 4, 5, 6] == lists[-1].tolist()
-    assert [part.tolist() for part in lists.to_nested().unbind()] == [[1, 2], [], [3, 4, 5, 6]]
-    with pytest.raises(IndexError):
-        lists[3]
-
-
 def test_all_types_of_columns(tmp_path):
     columns = {
         "bool": pa.array([True, False, True]),

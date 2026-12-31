@@ -54,7 +54,7 @@ def open(path, library="torch", device=None, *, storage_options=None):
             raise FileNotFoundError(f"no file is like {path}")
         return Catalog(files, [Part(place) for place in places], **how)
     root = root.rstrip("/")
-    if root.endswith((".parquet", ".pq", ".parq")) and not files.isdir(root):
+    if root.endswith((".parquet", ".pq", ".parq")):
         return Catalog(files, [Part(root)], **how)
     collection = _properties(files, f"{root}/collection.properties")
     main = f"{root}/{collection['hats_primary_table_url'].strip('/')}" if collection else root
@@ -323,7 +323,7 @@ class Catalog:
             for file in Reader(self._files, part, self._sky).files:
                 names = file.schema.names if columns is None else columns
                 for leaf in file.leaves(names):
-                    for group in range(file.metadata.num_row_groups):
+                    for group in file.groups(None):
                         chunk = file.metadata.row_group(group).column(leaf)
                         _add(
                             made, chunk.path_in_schema.removesuffix(".list.element"), chunk.statistics, chunk.num_values
