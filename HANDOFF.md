@@ -6,7 +6,7 @@ how to test it.
 - **What it is.** Catalogs in HATS and Parquet as batches of tensors, with light curves as lists of different lengths. It
   searches the sky, matches catalogs, and writes them. It is Python on pyarrow and PyTorch, and does not use bolide.
 - **State.** Its tests pass on Linux, Macs and Windows. The questions of io-harness about HATS all have the right answer.
-  A small circle of about 180 public catalogs was read, with up to 150 columns each, and compared with LSDB 0.12: those of
+  A small circle of 184 public catalogs was read, with up to 150 columns each, and compared with LSDB 0.12: those of
   data.lsdb.io, LIneA and CDS, and the Multimodal Universe on Hugging Face. hats accepts the catalogs that it writes in its
   strict check. It is not on PyPI.
 - **Where things are.** `_files` gets bytes, `_pages` finds single pages, `_read` has the rows of one part, `_catalog` has
