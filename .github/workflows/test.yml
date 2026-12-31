@@ -1,0 +1,32 @@
+name: test
+
+# Not at a push. Tests run on a machine of one's own first, and GitHub comes last.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install '.[test]'
+      - run: ruff format --check && ruff check
+      - run: pytest -n 4
+      # hats and LSDB read what this writes.
+      - if: matrix.os == 'ubuntu-24.04'
+        run: pip install '.[compare]' && pytest -k lsdb

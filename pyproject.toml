@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "torchhats"
 version = "0.1.0"
-description = "Catalogs of the sky in Parquet and HATS as batches of tensors for PyTorch, with light curves"
+description = "Catalogs of the sky in Parquet and HATS as batches of tensors for PyTorch and JAX, with light curves"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -14,7 +14,9 @@ dependencies = ["fsspec", "numpy", "pyarrow>=17", "torch>=2.4"]
 
 [project.optional-dependencies]
 remote = ["aiohttp", "s3fs"]
-test = ["cdshealpix", "pytest"]
+test = ["aiohttp", "cdshealpix", "jax", "mocpy", "pytest", "pytest-xdist", "ruff", "scipy"]
+# LSDB and hats, for a test that they read what this writes, and for bench/compare.py.
+compare = ["lsdb", "lsst-sphgeom"]
 
 [tool.ruff]
 line-length = 120

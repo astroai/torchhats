@@ -1,268 +1,447 @@
 """Catalogs in files of Parquet, and in particular those of HATS, which cut the sky into pixels."""
 
+import copy
 import csv
 import io
 import itertools
+import os
 import queue
 import threading
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import fsspec
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
+import torch
 from torch.utils.data import IterableDataset, get_worker_info
 
 from . import _sky
-from ._tensors import Batch, batch_of
+from ._files import again, texts
+from ._read import File, Part, Reader, Sky
+from ._tensors import batch_of, joined
 
-PIXEL = "_healpix_29"
+# So many bytes of rows are read ahead at most, but always one group.
+_MEMORY = 1 << 30
 
 
-def open(path, *, storage_options=None):
+def open(path, library="torch", device=None, *, storage_options=None):
     """A catalog of HATS, or files of Parquet.
 
-    `path` is a folder with a collection or a catalog, on a disk or an address such as `https://…` or `s3://…`. For other
-    catalogs it is a file, a pattern such as `rows/*.parquet`, or a list of files. `storage_options` go to fsspec.
+    path: a folder with a collection or a catalog, on a disk or an address such as `https://…` or `s3://…`. For other
+        catalogs it is a file, a pattern such as `rows/*.parquet`, or a list of files.
+    library: "torch", "jax" or "numpy", for the arrays that one gets.
+    device: where they are, such as "cuda". It is a device of the library.
+    storage_options: these go to fsspec.
     """
+    if library not in ("torch", "jax", "numpy"):
+        raise ValueError(f"{library} is not torch, jax or numpy")
+    if library == "numpy" and device is not None:
+        raise ValueError("NumPy has no devices")
+    how = {"library": library, "device": device}
     options = storage_options or {}
     if isinstance(path, (list, tuple)):
         found = [fsspec.core.url_to_fs(str(one), **options) for one in path]
         if not found:
             raise ValueError("there are no files")
-        return Catalog(found[0][0], [Part(place) for _, place in found])
+        return Catalog(found[0][0], [Part(place) for _, place in found], **how)
     files, root = fsspec.core.url_to_fs(str(path), **options)
     if "*" in root:
         places = sorted(files.glob(root))
         if not places:
             raise FileNotFoundError(f"no file is like {path}")
-        return Catalog(files, [Part(place) for place in places])
+        return Catalog(files, [Part(place) for place in places], **how)
     root = root.rstrip("/")
-    if root.endswith((".parquet", ".pq", ".parq")) and not files.isdir(root):
-        return Catalog(files, [Part(root)])
-    collection = _properties(files, f"{root}/collection.properties")
-    if collection:
-        root = f"{root}/{collection['hats_primary_table_url'].strip('/')}"
-    properties = _properties(files, f"{root}/hats.properties") or _properties(files, f"{root}/properties")
-    if properties is None:
+    if root.endswith((".parquet", ".pq", ".parq")):
+        return Catalog(files, [Part(root)], **how)
+    (text,) = texts(files, [f"{root}/collection.properties"])
+    collection = _pairs_in(text) if text else None
+    main = f"{root}/{collection['hats_primary_table_url'].strip('/')}" if collection else root
+    made = _hats(files, main, collection or {}, how)
+    if made is None:
         raise FileNotFoundError(f"{path} is no catalog of HATS: it has no hats.properties")
-    return _hats(files, root, (collection or {}) | properties)
+    made._collection = root if collection else None
+    return made
 
 
-def _properties(files, place):
-    try:
-        text = files.cat_file(place).decode()
-    except FileNotFoundError:
-        return None
+def _pairs_in(text):
+    text = text.decode()
     pairs = [line.split("=", 1) for line in text.splitlines() if "=" in line and not line.startswith("#")]
     return {name.strip(): value.strip().replace("\\:", ":").replace("\\=", "=") for name, value in pairs}
 
 
-def _hats(files, root, properties):
-    text = files.cat_file(f"{root}/partition_info.csv").decode()
+def _hats(files, root, collection, how):
+    places = [f"{root}/{name}" for name in ("hats.properties", "properties", "partition_info.csv")]
+    new, old, rows = texts(files, places)
+    if new is None and old is None:
+        return None
+    if rows is None:
+        raise FileNotFoundError(f"{places[2]} is not there, so nobody knows the parts of the catalog")
+    properties = collection | _pairs_in(old if new is None else new)
     suffix = properties.get("hats_npix_suffix", ".parquet")
     parts = []
-    for row in csv.DictReader(io.StringIO(text), skipinitialspace=True):
-        order, pixel = int(row["Norder"]), int(row["Npix"])
+    for order, pixel in _cells_in(rows, places[2]):
         place = f"{root}/dataset/Norder={order}/Dir={pixel // 10000 * 10000}/Npix={pixel}"
         if suffix != "/":
             place += suffix
-        parts.append(Part(place, order, pixel, is_folder=suffix == "/"))
-    return Catalog(files, parts, properties)
+        parts.append(Part(place, order, pixel, suffix == "/", properties.get("dataproduct_type") == "margin"))
+    return Catalog(files, parts, properties, **how)
 
 
-class Part:
-    """The rows of one pixel of the sky, or of any file."""
-
-    __slots__ = ("is_folder", "order", "pixel", "place")
-
-    def __init__(self, place, order=None, pixel=None, is_folder=False):
-        self.place = place
-        self.order = order
-        self.pixel = pixel
-        self.is_folder = is_folder
-
-    def __repr__(self):
-        return f"Part({self.place!r})" if self.order is None else f"Part(order={self.order}, pixel={self.pixel})"
-
-
-class Cone:
-    """A circle on the sky."""
-
-    def __init__(self, ra, dec, radius):
-        self.center = _sky.vectors(ra, dec)
-        self.radius = float(np.radians(radius))
-
-    def ranges(self, part):
-        return _sky.around(part.order, part.pixel, self.center, self.radius)
-
-    def has(self, ra, dec):
-        return _sky.distances(_sky.vectors(ra, dec), self.center) <= self.radius
+def _cells_in(rows, place):
+    """The order and the pixel of each part that a list has."""
+    try:
+        rows = csv.DictReader(io.StringIO(rows.decode()), skipinitialspace=True)
+        cells = [(int(row["Norder"]), int(row["Npix"])) for row in rows]
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"{place} is damaged: it has no Norder and Npix for each part") from error
+    if any(not (0 <= order <= _sky.FINEST and 0 <= pixel < 12 << 2 * order) for order, pixel in cells):
+        raise ValueError(f"{place} is damaged: it has pixels that are not there")
+    starts, stops = (
+        np.array([pixel + i << 2 * (_sky.FINEST - order) for order, pixel in cells], np.int64) for i in (0, 1)
+    )
+    along = np.argsort(starts)
+    if (starts[along][1:] < stops[along][:-1]).any():
+        raise ValueError(f"{place} is damaged: two parts have the same place on the sky, so rows would come twice")
+    return cells
 
 
 class Catalog:
     """The rows of a catalog. Nothing is read before somebody asks for them.
 
     `parts` are its pieces, which for HATS are pixels of the sky. `properties` has what HATS says about the catalog.
+    `cone`, `box`, `polygon`, `moc`, `pixels`, `where` and `find` give the same catalog with some of its rows only, and
+    can follow each other.
     """
 
-    def __init__(self, files, parts, properties=None, cone=None):
+    def __init__(self, files, parts, properties=None, library="torch", device=None):
         self._files = files
         self.parts = parts
         self.properties = properties or {}
-        self._cone = cone
+        self._sky = Sky(self.properties)
+        self._library, self._device = library, device
+        self._collection = None
+        self._regions, self._where = (), None
+        self._is_whole = True
+        # It says what the columns are, also after a search that leaves no parts.
+        self._example = parts[0] if parts else None
+        self._sizes = self._margin = None
+
+    def _with(self, **changes):
+        made = copy.copy(self)
+        made.__dict__.update(changes)
+        made._is_whole, made._sizes = False, None
+        return made
 
     def __repr__(self):
         name = self.properties.get("obs_collection", self.parts[0].place if self.parts else "")
-        return f"<torchhats.Catalog {name}: {len(self.parts)} parts>"
+        return f"<torchhats.{type(self).__name__} {name}: {len(self.parts)} parts>"
+
+    def _reader(self, part):
+        return Reader(self._files, part, self._sky, self._regions, self._where)
 
     @property
     def schema(self):
         """The columns and their types, as Arrow has them."""
-        with _Reader(self, self.parts[0]) as reader:
-            return reader.schema
+        return self._any_reader().schema
+
+    def _any_reader(self):
+        if self._example is None:
+            raise ValueError("the catalog has no parts at all, so nobody knows its columns")
+        return self._reader(self._example)
 
     def __getitem__(self, i):
         """The same catalog with some of its parts only."""
         parts = self.parts[i]
-        return Catalog(self._files, parts if isinstance(parts, list) else [parts], self.properties, self._cone)
+        return self._with(parts=parts if isinstance(parts, list) else [parts])
+
+    # Some of the rows
+
+    def search(self, region):
+        """The rows within a region of the sky. Files that cannot have any are not opened."""
+        if self._sky.ra is None or self._sky.dec is None:
+            raise ValueError("only a catalog of HATS says where its rows are on the sky")
+        cells = [part.cells() for part in self.parts]
+        counts = [len(some) for some in cells]
+        orders = np.repeat(np.array([part.order for part in self.parts], np.int64), counts)
+        is_touched = region.touches(orders, np.concatenate([np.empty(0, np.int64), *cells]))
+        numbers = np.repeat(np.arange(len(cells)), counts)
+        parts = [self.parts[i] for i in np.unique(numbers[is_touched])]
+        return self._with(parts=parts, _regions=(*self._regions, region))
 
     def cone(self, ra, dec, radius):
-        """The rows within a circle on the sky, all in degrees. Files that cannot have any are not opened."""
-        if self._cone is not None:
-            raise ValueError("this is a circle of a catalog already")
-        if "hats_col_ra" not in self.properties:
-            raise ValueError("only a catalog of HATS says where its rows are on the sky")
-        if not 0 <= radius <= 180:
-            raise ValueError("the radius is between 0 and 180 degrees")
-        cone = Cone(ra, dec, radius)
-        parts = [part for part in self.parts if len(cone.ranges(part))]
-        return Catalog(self._files, parts, self.properties, cone)
+        """The rows within a circle on the sky, all in degrees."""
+        return self.search(_sky.Cone(ra, dec, radius))
+
+    def box(self, ra=None, dec=None):
+        """The rows between two right ascensions and two declinations, in degrees. `ra=(350, 10)` goes over 0."""
+        return self.search(_sky.Box(ra, dec))
+
+    def polygon(self, corners):
+        """The rows within a polygon, a list of (ra, dec) in degrees. Its edges are parts of great circles, and it can have
+        dents."""
+        return self.search(_sky.Polygon(corners))
+
+    def moc(self, moc):
+        """The rows within a coverage map: a `mocpy.MOC`, or an array (n, 2) with ranges of pixels of the order 29."""
+        ranges = getattr(moc, "to_depth29_ranges", moc)
+        return self.search(_sky.Ranges(ranges() if callable(ranges) else ranges))
+
+    def pixels(self, order, pixels):
+        """The rows within some pixels of HEALPix, in the nested order. `torchhats.pixels` has their numbers."""
+        pixels = _sky.distinct(np.asarray(pixels, np.int64))
+        if len(pixels) and not (0 <= pixels[0] and pixels[-1] < 12 << 2 * order):
+            raise ValueError(f"the order {order} has pixels from 0 to {(12 << 2 * order) - 1}")
+        return self.search(_sky.Ranges(_sky.ranges_of(order, pixels)))
+
+    def where(self, expression):
+        """The rows for which an expression is true, such as `pyarrow.compute.field("ruwe") < 1.4`."""
+        return self._with(_where=expression if self._where is None else self._where & expression)
+
+    def find(self, column, values):
+        """The rows that have one of some values in a column for which the collection has an index, such as numbers of
+        sources. Only files with such rows are opened."""
+        names = self.properties.get("all_indexes", "").split()
+        indexes = dict(zip(names[::2], names[1::2]))
+        if column not in indexes or self._collection is None:
+            known = f"There are some for {', '.join(indexes)}. " if indexes else ""
+            raise ValueError(
+                f"the catalog has no index of {column}. {known}Without one, "
+                f"where(pyarrow.compute.field({column!r}).isin(…)) looks at all rows"
+            )
+        wanted = pc.field(column).isin(pa.array(np.asarray(values).ravel().tolist()))
+        root = f"{self._collection}/{indexes[column]}/dataset"
+        about = pq.read_metadata(pa.BufferReader(again(lambda: self._files.cat_file(f"{root}/_metadata"))))
+        groups = File.groups_of(about, about.schema.to_arrow_schema(), wanted)
+        places = dict.fromkeys(about.row_group(group).column(0).file_path for group in groups)
+        index = Catalog(self._files, [Part(f"{root}/{place}") for place in places]).where(wanted)
+        has_places = self._sky.pixel in about.schema.names
+        found = index.table([self._sky.pixel] if has_places else ["Norder", "Npix"]) if places else None
+        if found is None or not found.num_rows:
+            ranges = np.empty((0, 2), np.int64)
+        elif has_places:
+            pixels = _sky.distinct(found[0].to_numpy())
+            ranges = self._sky.fine(np.stack([pixels, pixels + 1], -1))
+        else:
+            ranges = np.concatenate(
+                [
+                    _sky.ranges_of(int(order), [pixel])
+                    for order, pixel in {tuple(row.values()) for row in found.to_pylist()}
+                ]
+            )
+        return self.search(_sky.Ranges(ranges)).where(wanted)
+
+    @property
+    def margin(self):
+        """The rows just outside of each part, as a catalog with the same parts, or None. A collection can have it."""
+        name = self.properties.get("default_margin") or next(iter(self.properties.get("all_margins", "").split()), None)
+        if self._margin is None and name and self._collection is not None:
+            how = {"library": self._library, "device": self._device}
+            self._margin = _hats(self._files, f"{self._collection}/{name}", {}, how)
+        if self._margin is None:
+            return None
+        return self._margin._with(_regions=self._regions, _where=self._where)
+
+    # With another catalog
+
+    def crossmatch(self, other, name, arcsec=1.0, *, neighbours=1, beyond=0.0, how="inner", lists=False):
+        """Pairs of rows that are close to each other on the sky, as a catalog. See `Pairs`.
+
+        other: a catalog of HATS.
+        name: its columns get this and a dot before their names, such as "ztf.mag". "ztf._dist_arcsec" is how far the
+            two places are from each other.
+        arcsec: how far that can be.
+        neighbours: so many rows of the other catalog does each row get, the nearest ones. None is for all.
+        beyond: rows that are not farther than this are left out, for example the same star in the same catalog.
+        how: "inner" leaves out rows without a neighbour. "left" keeps them, and the other columns lack values there.
+        lists: each row comes once, and has all of its neighbours in a `Ragged` for each column.
+        """
+        from ._pairs import Near, Pairs
+
+        return Pairs(self, other, name, Near(arcsec, neighbours, beyond), how, lists)
+
+    def join(self, other, name, on, *, how="inner", lists=False, arcsec=10.0):
+        """Pairs of rows that have the same value in a column, such as the number of a source. See `crossmatch`.
+
+        on: the name of the column, or a pair of names if they differ.
+        arcsec: the places in the two catalogs do not differ by more than this.
+        """
+        from ._pairs import Pairs, Same
+
+        left, right = (on, on) if isinstance(on, str) else on
+        return Pairs(self, other, name, Same(left, right, arcsec), how, lists)
+
+    # The rows
+
+    def table(self, columns=None, *, where=None):
+        """All rows as a table of Arrow, for pandas, polars and others."""
+        catalog = self if where is None else self.where(where)
+        tables = list(_stream(catalog, [(part, None) for part in catalog.parts], columns, lambda table: table))
+        return pa.concat_tables(tables) if tables else catalog._nothing(columns)
+
+    def _pixels(self):
+        """The pixels of the finest order in which the rows are."""
+        return self._sky.pixels(self.table(self._sky.finest(self.schema.names) or [self._sky.ra, self._sky.dec]))
+
+    def _nothing(self, columns):
+        return self._any_reader().nothing(columns)
 
     def read(self, columns=None, *, where=None, fill=None):
         """All rows as one `Batch`, for what fits in memory. The arguments are those of `batches`."""
-        tables = []
-        for part in self.parts:
-            with _Reader(self, part) as reader:
-                tables += [reader.read([group], columns, where) for group in reader.groups()]
-        if not tables:
-            if not self.parts:
-                raise ValueError("no part of the catalog is there")
-            with _Reader(self, self.parts[0]) as reader:
-                tables = [reader.read([], columns, None)]
-        return batch_of(pa.concat_tables(tables), fill)
+        catalog = self if where is None else self.where(where)
+        plan = [(part, None) for part in catalog.parts]
+        batches = list(_stream(catalog, plan, columns, partial(batch_of, fill=fill)))
+        return catalog._finished(joined(batches) if batches else batch_of(catalog._nothing(columns), fill))
+
+    def _finished(self, batch):
+        if self._library == "torch" and self._device is None and batch.is_ready():
+            return batch
+        if self._library == "torch" and self._device is not None and torch.device(self._device).type == "cuda":
+            batch = batch.pin_memory()
+        return batch.in_library(self._library, self._device)
 
     def batches(self, size, columns=None, *, shuffle=False, seed=0, mix=8, where=None, fill=None, drop_last=False,
-                share=(0, 1), ahead=2):  # fmt: skip
+                share=(0, 1), even=False, steps=None, ahead=2):  # fmt: skip
         """Go through all rows in batches of `size`. See `Batches`."""
-        return Batches(self, size, columns, shuffle, seed, mix, where, fill, drop_last, share, ahead)
+        catalog = self if where is None else self.where(where)
+        return Batches(catalog, size, columns, shuffle, seed, mix, fill, drop_last, share, even, steps, ahead)
+
+    def count(self):
+        """How many rows there are. A whole catalog of HATS says it. Otherwise all files are opened, and if only some rows
+        are wanted, the columns are read that say which."""
+        if self._is_whole and "hats_nrows" in self.properties:
+            return int(self.properties["hats_nrows"])
+        return sum(rows for units in self._counted() for _, rows in units)
+
+    def _counted(self):
+        """The groups of rows of each part, with the number of their rows that are wanted."""
+        if self._sizes is None:
+
+            def counted(part):
+                reader = self._reader(part)
+                return [(unit, reader.count(unit, reader.find(unit))) for unit in reader.units()]
+
+            with _pool(self._files) as pool:
+                self._sizes = list(
+                    _ahead(((partial(counted, part), 0) for part in self.parts), pool, 2 * _threads(self._files))
+                )
+        return self._sizes
+
+    def statistics(self, columns=None):
+        """The least and largest value of columns, and how many values are missing, from the ends of the files. It is for
+        all rows of the parts, whatever `where` and regions say, and has only numbers that the files know."""
+
+        def known(part):
+            made = {}
+            for file in Reader(self._files, part, self._sky).files:
+                names = file.schema.names if columns is None else columns
+                for leaf in file.leaves(names):
+                    for group in file.groups(None):
+                        chunk = file.metadata.row_group(group).column(leaf)
+                        _add(
+                            made, chunk.path_in_schema.removesuffix(".list.element"), chunk.statistics, chunk.num_values
+                        )
+            return made
+
+        found = {}
+        with _pool(self._files) as pool:
+            for made in _ahead(((partial(known, part), 0) for part in self.parts), pool, 2 * _threads(self._files)):
+                for name, one in made.items():
+                    found[name] = _both(found[name], one) if name in found else one
+        return found
 
 
-class _Reader:
-    """An open part: a file, or several that count as one."""
-
-    def __init__(self, catalog, part):
-        files = catalog._files
-        self._catalog, self._part = catalog, part
-        places = [part.place]
-        if part.is_folder:
-            places = sorted(place for place in files.ls(part.place, detail=False) if place.endswith(".parquet"))
-        self._opened = []
-        self._files = []
-        is_local = isinstance(files, fsspec.implementations.local.LocalFileSystem)
-        try:
-            for place in places:
-                # The file system of Arrow reads local files without a detour through Python.
-                source = place if is_local else files.open(place, "rb", cache_type="none", block_size=1 << 20)
-                if not is_local:
-                    self._opened.append(source)
-                # Close columns come with one request.
-                self._files.append(pq.ParquetFile(source, pre_buffer=not is_local, memory_map=False))
-        except BaseException:
-            self.close()
-            raise
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.close()
-
-    def close(self):
-        for file in (*self._files, *self._opened):
-            file.close()
-
-    @property
-    def schema(self):
-        return self._files[0].schema_arrow
-
-    def groups(self):
-        """The groups of rows that can have what is wanted: the number of a file, and that of a group in it."""
-        found = [(i, j) for i, file in enumerate(self._files) for j in range(file.num_row_groups)]
-        cone = self._catalog._cone
-        if cone is None:
-            return found
-        ranges = cone.ranges(self._part)
-        return [group for group in found if self._can_have(group, ranges)]
-
-    def _can_have(self, group, ranges):
-        about = self._files[group[0]].metadata.row_group(group[1])
-        for i in range(about.num_columns):
-            column = about.column(i)
-            if column.path_in_schema == PIXEL:
-                known = column.statistics
-                if known is None or not known.has_min_max:
-                    return True
-                return bool(((ranges[:, 0] <= known.max) & (ranges[:, 1] > known.min)).any())
-        return True
-
-    def read(self, groups, columns, where):
-        """Rows as a table of Arrow, with only the columns that somebody wants."""
-        names = list(columns) if columns is not None else None
-        cone, extra = self._catalog._cone, []
-        if names is not None:
-            self._check(names)
-            if where is not None:
-                extra += _names_in(where, self.schema.names)
-        if cone is not None:
-            properties = self._catalog.properties
-            ra, dec = properties["hats_col_ra"], properties["hats_col_dec"]
-            extra += [ra, dec]
-        if not groups:
-            table = self.schema.empty_table()
-            table = table if names is None else self._files[0].read_row_groups([], columns=names)
-            return _in_order(table, names)
-        wanted = None if names is None else list(dict.fromkeys(names + extra))
-        table = pa.concat_tables([self._files[i].read_row_group(j, columns=wanted) for i, j in groups])
-        if cone is not None:
-            table = table.filter(pa.array(cone.has(table[ra].to_numpy(), table[dec].to_numpy())))
-        if where is not None:
-            table = table.filter(where)
-        return _in_order(table, names)
-
-    def _check(self, names):
-        for name in names:
-            kind = self.schema
-            for step in name.split("."):
-                index = kind.get_field_index(step) if name not in self.schema.names else 0
-                if index < 0:
-                    raise KeyError(f"there is no column {name}, but {', '.join(self.schema.names)}")
-                kind = kind.field(index).type if name not in self.schema.names else kind
+def _add(made, name, known, count):
+    """What a group of rows says about a column, together with the groups before it."""
+    has_both = known is not None and known.has_min_max
+    one = {
+        "min": known.min if has_both else None,
+        "max": known.max if has_both else None,
+        "missing": known.null_count if known is not None and known.has_null_count else None,
+        "values": count,
+    }
+    made[name] = _both(made[name], one) if name in made else one
 
 
-def _names_in(where, names):
-    # Arrow has no function for this. A name too much only costs time.
-    text = str(where)
-    return [name for name in names if name in text]
+def _both(one, other):
+    made = {}
+    for name, choose in (("min", min), ("max", max), ("missing", sum), ("values", sum)):
+        values = [part[name] for part in (one, other)]
+        # Without a least and largest number of a group, nobody knows that of all, but for groups without any numbers.
+        if name in ("min", "max"):
+            values = [part[name] for part in (one, other) if part["missing"] != part["values"]]
+        made[name] = None if None in values or not values else choose(values)
+    return made
 
 
-def _in_order(table, names):
-    """Only what was asked for. Arrow has the columns in the order of the file."""
-    if names is None:
-        return table
-    return table.select(
-        list(dict.fromkeys(name if name in table.column_names else name.split(".")[0] for name in names))
-    )
+def _threads(files):
+    is_near = isinstance(files, fsspec.implementations.local.LocalFileSystem)
+    return min(4, os.cpu_count() or 1) if is_near else 8
+
+
+def _pool(files):
+    return ThreadPoolExecutor(_threads(files), "torchhats")
+
+
+def _ahead(jobs, pool, most, memory=0):
+    """What jobs return, in their order, while the next ones are at work. A job is a function and the bytes it needs."""
+    jobs = iter(jobs)
+    waiting, held, job = deque(), 0, next(jobs, None)
+    try:
+        while waiting or job is not None:
+            while job is not None and len(waiting) < most and (not waiting or held + job[1] <= memory):
+                waiting.append((pool.submit(job[0]), job[1]))
+                held += job[1]
+                job = next(jobs, None)
+            made, size = waiting.popleft()
+            yield made.result()
+            del made
+            held -= size
+    finally:
+        for made, _ in waiting:
+            made.cancel()
+
+
+def _stream(catalog, plan, columns, change, mix=1, random=None):
+    """The rows of each group of a plan, after a `change` in the thread that has read them.
+
+    plan: parts, and for each one its groups with their first and last row, or None for all. `mix` parts take turns.
+    random: this decides the order of the groups of a part that has None.
+    """
+    threads = _threads(catalog._files)
+
+    def opened(part, units):
+        reader = catalog._reader(part)
+        return reader, [(unit, None, None) for unit in reader.units()] if units is None else units
+
+    def read(reader, unit, start, stop):
+        table = reader.take(unit, reader.find(unit), columns)
+        return change(table if start is None else table.slice(start, stop - start))
+
+    def jobs(readers):
+        turns = deque()
+        while True:
+            while len(turns) < mix and (one := next(readers, None)) is not None:
+                reader, units = one
+                if random is not None:
+                    random.shuffle(units)
+                turns.append((reader, deque(units)))
+            if not turns:
+                return
+            for _ in range(len(turns)):
+                reader, units = turns.popleft()
+                if units:
+                    unit, start, stop = units.popleft()
+                    yield partial(read, reader, unit, start, stop), reader.size(unit, columns)
+                if units:
+                    turns.append((reader, units))
+
+    with _pool(catalog._files) as pool:
+        readers = _ahead(((partial(opened, *one), 0) for one in plan), pool, max(threads, mix))
+        yield from _ahead(jobs(readers), pool, threads, _MEMORY)
 
 
 class Batches(IterableDataset):
@@ -275,13 +454,20 @@ class Batches(IterableDataset):
     where: an expression of `pyarrow.compute` that says which rows to take.
     fill: numbers for missing values, by the names of columns. Floats are NaN there without it.
     share: `(rank, count)` gives each of several processes parts of its own. The workers of a `DataLoader` share them
-        without that. They do not all get the same number of batches.
-    ahead: so many groups of batches are read before they are needed.
+        without that. They do not all get the same number of batches, unless `even` or `steps` is there.
+    even: all processes of `share` get the same number of rows, and so of batches. Up to `count - 1` rows are left out,
+        others in each epoch if they are shuffled. For that, all files are opened at first, and with `where` or a region,
+        the columns are read that these need.
+    steps: each process gets so many batches, whatever the catalog has. After its last row it starts again, in another
+        order if they are shuffled, and an epoch ends early if there are too many rows.
+    ahead: so many batches are ready before they are needed.
     """
 
-    def __init__(self, catalog, size, columns, shuffle, seed, mix, where, fill, drop_last, share, ahead):
+    def __init__(self, catalog, size, columns, shuffle, seed, mix, fill, drop_last, share, even, steps, ahead):
         if size < 1 or mix < 1:
             raise ValueError("size and mix are at least 1")
+        if steps is not None and steps < 1:
+            raise ValueError("there is at least one step")
         rank, count = share
         if not 0 <= rank < count:
             raise ValueError("share is the number of a process, from 0 on, and how many there are")
@@ -291,12 +477,16 @@ class Batches(IterableDataset):
         self.shuffle = shuffle
         self.seed = seed
         self.mix = mix if shuffle else 1
-        self.where = where
         self.fill = fill
         self.drop_last = drop_last
         self.share = (rank, count)
+        self.even = even
+        self.steps = steps
         self.ahead = ahead
         self.epoch = 0
+        if even:
+            # Now, so that the workers of a `DataLoader` get it with the rest.
+            catalog._counted()
 
     def set_epoch(self, epoch):
         """The next loop has another order. Without this, each loop has that of the epoch after the last one."""
@@ -304,56 +494,107 @@ class Batches(IterableDataset):
 
     def __iter__(self):
         epoch, self.epoch = self.epoch, self.epoch + 1
-        rank, count = self.share
         worker = get_worker_info()
-        if worker is not None:
-            rank, count = rank * worker.num_workers + worker.id, count * worker.num_workers
-        return _soon(self._batches(epoch, rank, count), self.ahead)
+        workers = (0, 1) if worker is None else (worker.id, worker.num_workers)
+        return _soon(self._batches(epoch, *workers), self.ahead)
 
-    def _batches(self, epoch, rank, count):
-        random = np.random.default_rng([self.seed, epoch])
+    def _batches(self, epoch, worker, workers):
+        made = self._turn(epoch, 0, worker, workers)
+        if self.steps is not None:
+            steps = self.steps // workers + (worker < self.steps % workers)
+            made = itertools.islice(self._turns(epoch, worker, workers), steps)
+        for batch in made:
+            if workers > 1 or get_worker_info() is not None:
+                # A process sends the whole memory of a tensor to another one, so it should have no more than the batch.
+                batch = batch.take(torch.arange(batch.rows))
+            yield self.catalog._finished(batch)
+
+    def _turns(self, epoch, worker, workers):
+        for turn in itertools.count():
+            is_empty = True
+            for batch in self._turn(epoch, turn, worker, workers):
+                is_empty = False
+                yield batch
+            if is_empty:
+                raise ValueError("there are no rows for this process. With even=True, all have some")
+
+    def _turn(self, epoch, turn, worker, workers):
+        """All rows of a process once."""
+        random = np.random.default_rng([self.seed, epoch, turn])
+        rank, count = self.share
+        # All processes shuffle in the same way, so that each part is in one of them.
+        plan = (
+            self._even(random, worker, workers)
+            if self.even
+            else self._parts(random, rank * workers + worker, count * workers)
+        )
+        random = np.random.default_rng([self.seed, epoch, turn, rank, worker])
+        rows = _stream(
+            *(self.catalog, plan, self.columns, partial(batch_of, fill=self.fill), self.mix),
+            random if self.shuffle and not self.even else None,
+        )
+        return self._shuffled(rows, random) if self.shuffle else self._in_order(rows)
+
+    def _parts(self, random, rank, count):
         parts = list(self.catalog.parts)
         if self.shuffle:
-            # All processes shuffle in the same way, so that each part is in one of them.
             random.shuffle(parts)
-        random = np.random.default_rng([self.seed, epoch, rank])
-        left = None
-        groups = self._groups(parts[rank::count], random)
-        while some := list(itertools.islice(groups, self.mix)):
-            table = pa.concat_tables(some if left is None else [left, *some])
-            rows = table.num_rows
-            if self.shuffle:
-                table = table.take(pa.array(random.permutation(rows)))
-            end = rows - rows % self.size
-            for start in range(0, end, self.size):
-                yield batch_of(table.slice(start, self.size), self.fill)
-            # What is left goes to the next ones. It is copied, so that it does not hold all of them in memory.
-            left = table.take(pa.array(np.arange(end, rows)))
-        if left is not None and left.num_rows and not self.drop_last:
-            yield batch_of(left, self.fill)
+        return [(part, None) for part in parts[rank::count]]
 
-    def _groups(self, parts, random):
-        """Tables with the rows of a group, from several parts in turns if the rows are to be mixed."""
-        parts = deque(parts)
-        opened = []
-        try:
-            while parts or opened:
-                while parts and len(opened) < self.mix:
-                    reader = _Reader(self.catalog, parts.popleft())
-                    groups = reader.groups()
-                    if self.shuffle:
-                        random.shuffle(groups)
-                    opened.append((reader, deque(groups)))
-                for one in list(opened):
-                    reader, groups = one
-                    if groups:
-                        yield reader.read([groups.popleft()], self.columns, self.where)
-                    if not groups:
-                        opened.remove(one)
-                        reader.close()
-        finally:
-            for reader, _ in opened:
-                reader.close()
+    def _even(self, random, worker, workers):
+        """A part of all rows that has the same size for each process."""
+        found = [(part, list(units)) for part, units in zip(self.catalog.parts, self.catalog._counted())]
+        if self.shuffle:
+            random.shuffle(found)
+            for _, units in found:
+                random.shuffle(units)
+        rank, count = self.share
+        mine = sum(rows for _, units in found for _, rows in units) // count
+        first, last = (rank * mine + mine * (worker + i) // workers for i in (0, 1))
+        plan, at = [], 0
+        for part, units in found:
+            some = []
+            for unit, rows in units:
+                start, stop = max(first - at, 0), min(last - at, rows)
+                if start < stop:
+                    some.append((unit, start, stop))
+                at += rows
+            if some:
+                plan.append((part, some))
+        return plan
+
+    def _shuffled(self, rows, random):
+        left = []
+        while some := list(itertools.islice(rows, self.mix)):
+            whole = joined(left + some)
+            del some
+            whole = whole.take(torch.from_numpy(random.permutation(whole.rows)))
+            end = whole.rows - whole.rows % self.size
+            for start in range(0, end, self.size):
+                yield whole.part(start, start + self.size)
+            # A copy, so that it does not hold all of them in memory.
+            left = [whole.take(torch.arange(end, whole.rows))]
+        if left and left[0].rows and not self.drop_last:
+            yield left[0]
+
+    def _in_order(self, rows):
+        left = None
+        for some in rows:
+            start = 0
+            if left is not None:
+                start = min(self.size - left.rows, some.rows)
+                left = joined([left, some.part(0, start)])
+                if left.rows < self.size:
+                    continue
+                yield left
+                left = None
+            end = some.rows - (some.rows - start) % self.size
+            for at in range(start, end, self.size):
+                yield some.part(at, at + self.size)
+            if end < some.rows:
+                left = some.take(torch.arange(end, some.rows))
+        if left is not None and not self.drop_last:
+            yield left
 
 
 def _soon(work, count):
@@ -396,6 +637,3 @@ def _soon(work, count):
     finally:
         is_over.set()
         thread.join()
-
-
-__all__ = ["Batch", "Batches", "Catalog", "open"]

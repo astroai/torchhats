@@ -13,69 +13,6 @@ from torchhats import _sky
 ROWS = 6000
 
 
-def pixels(order, ra, dec):
-    healpix = pytest.importorskip("cdshealpix.nested")
-    from astropy.coordinates import Latitude, Longitude
-
-    return healpix.lonlat_to_healpix(Longitude(ra, "deg"), Latitude(dec, "deg"), order).astype(np.int64)
-
-
-@pytest.fixture(scope="module")
-def table():
-    """Stars all over the sky, with many near a pole and near one place, each with a light curve."""
-    random = np.random.default_rng(0)
-    ra = random.uniform(0, 360, ROWS)
-    dec = np.degrees(np.arcsin(random.uniform(-1, 1, ROWS)))
-    dec[:500] = random.uniform(89.5, 90, 500)
-    ra[500:1500], dec[500:1500] = random.normal(359.99, 0.05, 1000) % 360, random.normal(-10, 0.05, 1000)
-    lengths = random.integers(0, 40, ROWS)
-    offsets = np.append(0, np.cumsum(lengths))
-    time, mag = random.normal(size=offsets[-1]), random.normal(size=offsets[-1]).astype("f4")
-    curves = [pa.ListArray.from_arrays(offsets.astype("i4"), pa.array(values)) for values in (time, mag)]
-    is_missing = random.random(ROWS) < 0.1
-    made = pa.table(
-        {
-            "_healpix_29": pixels(29, ra, dec),
-            "id": np.arange(ROWS),
-            "ra": ra,
-            "dec": dec,
-            "parallax": pa.array(random.normal(size=ROWS).astype("f4"), mask=is_missing),
-            "count": pa.array(random.integers(0, 9, ROWS).astype("i2"), mask=is_missing),
-            "name": [f"star {i}" for i in range(ROWS)],
-            "mag": curves[1],
-            "lightcurve": pa.StructArray.from_arrays(curves, ["time", "mag"]),
-        }
-    )
-    return made.sort_by("_healpix_29")
-
-
-@pytest.fixture(scope="module", params=[".parquet", "/"])
-def folder(request, table, tmp_path_factory):
-    root = tmp_path_factory.mktemp("sky")
-    catalog = root / "stars"
-    lines = ["Norder,Npix"]
-    finest = table["_healpix_29"].to_numpy()
-    for order, wanted in ((0, range(6)), (1, range(24, 48))):
-        for pixel in wanted:
-            rows = table.filter(pa.array(finest >> 2 * (29 - order) == pixel))
-            if not len(rows):
-                continue
-            lines.append(f"{order},{pixel}")
-            place = catalog / f"dataset/Norder={order}/Dir=0/Npix={pixel}"
-            if request.param == "/":
-                place.mkdir(parents=True)
-                pq.write_table(rows[:100], place / "a.parquet", row_group_size=70)
-                pq.write_table(rows[100:], place / "b.parquet", row_group_size=70)
-            else:
-                place.parent.mkdir(parents=True, exist_ok=True)
-                pq.write_table(rows, f"{place}.parquet", row_group_size=70)
-    (catalog / "partition_info.csv").write_text("\n".join(lines))
-    text = f"#HATS catalog\nobs_collection=stars\nhats_col_ra=ra\nhats_col_dec=dec\nhats_npix_suffix={request.param}\n"
-    (catalog / "hats.properties").write_text(text)
-    (root / "collection.properties").write_text("#HATS Collection\nhats_primary_table_url=stars\n")
-    return root
-
-
 def check(batches, table, names=("id", "parallax", "mag", "lightcurve", "name")):
     """Whether the batches have each row of the table once."""
     ids = torch.cat([batch["id"] for batch in batches]).numpy()
@@ -162,24 +99,6 @@ def test_circles(folder, table):
     assert opened < len(circles) * len(catalog.parts) / 2
 
 
-def test_ranges_never_lack_a_pixel():
-    random = np.random.default_rng(2)
-    for _ in range(300):
-        order, radius = int(random.integers(0, 8)), 10 ** random.uniform(-7, 0.3)
-        ra, dec = random.uniform(0, 360), np.degrees(np.arcsin(random.uniform(-1, 1)))
-        center = _sky.vectors(ra, dec)
-        # Places in the circle, and the pixels that they are in.
-        places = center + random.normal(size=(200, 3)) * radius / 2
-        places /= np.linalg.norm(places, axis=1)[:, None]
-        places = places[_sky.distances(places, center) <= radius]
-        finest = pixels(29, np.degrees(np.arctan2(places[:, 1], places[:, 0])), np.degrees(np.arcsin(places[:, 2])))
-        for pixel in np.unique(finest >> 2 * (29 - order)):
-            ranges = _sky.around(order, pixel, center, radius)
-            mine = finest[finest >> 2 * (29 - order) == pixel]
-            assert (((mine[:, None] >= ranges[:, 0]) & (mine[:, None] < ranges[:, 1])).any(1)).all()
-            assert (np.diff(ranges.ravel()) > 0).all()
-
-
 def test_missing_values(folder, table):
     catalog = torchhats.open(folder)
     with pytest.raises(ValueError, match="count lacks some values"):
@@ -203,18 +122,6 @@ def test_conditions_and_parts_of_columns(folder, table):
     for wrong in ("nothing", "lightcurve.nothing"):
         with pytest.raises(KeyError, match="no column"):
             catalog.read([wrong])
-
-
-def test_ragged():
-    lists = torchhats.Ragged(torch.arange(1, 7), torch.tensor([0, 2, 2, 6]))
-    padded, is_there = lists.padded()
-    assert padded.tolist() == [[1, 2, 0, 0], [0, 0, 0, 0], [3, 4, 5, 6]]
-    assert is_there.sum(1).tolist() == [2, 0, 4] == lists.lengths.tolist()
-    assert lists.padded(1, fill=-1)[0].tolist() == [[1], [-1], [3]]
-    assert lists[1:][1].tolist() == [3, 4, 5, 6] == lists[-1].tolist()
-    assert [part.tolist() for part in lists.to_nested().unbind()] == [[1, 2], [], [3, 4, 5, 6]]
-    with pytest.raises(IndexError):
-        lists[3]
 
 
 def test_all_types_of_columns(tmp_path):
@@ -266,6 +173,27 @@ def test_plain_files_and_other_places(tmp_path, table):
         torchhats.open(tmp_path / "nothing*.parquet")
     with pytest.raises(ValueError, match="HATS"):
         torchhats.open(files[0]).cone(0, 0, 1)
+
+
+def test_a_damaged_list_of_parts(tmp_path):
+    (tmp_path / "hats.properties").write_text("hats_col_ra=ra\n")
+    for text, message in (
+        ("Norder,Npix\n0,1\n0,1\n", "come twice"),
+        ("Norder,Npix\n1,5\n0,1\n", "come twice"),
+        ("Norder,Npix\n0,12\n", "not there"),
+        ("Norder,Npix\n30,12\n", "not there"),
+        ("Norder,Npix\n0\n", "damaged"),
+        ("Norder,Npix\n0,a\n", "damaged"),
+        ("Order,Npix\n0,1\n", "damaged"),
+    ):
+        (tmp_path / "partition_info.csv").write_text(text)
+        with pytest.raises(ValueError, match=message):
+            torchhats.open(tmp_path)
+    (tmp_path / "partition_info.csv").write_text("Norder, Npix, num_rows\n1, 3, 7\n0, 1, 5\n")
+    assert [(part.order, part.pixel) for part in torchhats.open(tmp_path).parts] == [(1, 3), (0, 1)]
+    (tmp_path / "partition_info.csv").unlink()
+    with pytest.raises(FileNotFoundError, match="partition_info"):
+        torchhats.open(tmp_path)
 
 
 def test_an_error_in_the_thread_and_a_loop_that_ends_early(tmp_path, table):
