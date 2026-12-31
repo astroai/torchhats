@@ -184,16 +184,15 @@ class Together(Catalog):
         return super().count()
 
     def statistics(self, columns=None):
-        found = {}
+        found, mine = {}, dict.fromkeys(self.schema.names)
         for i, one in enumerate(self._members):
             names = one.names
-            wanted = [split(name, self.schema.names) for name in (self.schema.names if columns is None else columns)]
+            wanted = [split(name, mine) for name in (mine if columns is None else columns)]
             wanted = {".".join([names[top], *steps]): ".".join([top, *steps]) for top, steps in wanted if top in names}
             left = one.catalog._only([part.part for part in self.parts if part.member == i])
             for path, known in left.statistics(list(wanted)).items():
-                new = next(
-                    new + path[len(old) :] for old, new in wanted.items() if path == old or path.startswith(f"{old}.")
-                )
+                old, steps = split(path, wanted)
+                new = ".".join([wanted[old], *steps])
                 found[new] = both(found[new], known) if new in found else known
         return found
 
@@ -243,10 +242,10 @@ class _Reader:
         more = self._their.columns() if makes_pixels else []
         table = self._reader.take(unit, found, [*theirs, *more], rows) if theirs or more else None
         count = self._reader.count(unit, found) if rows is None else len(rows)
-        columns = []
+        columns, read = [], () if table is None else set(table.column_names)
         for field in made:
             old = self._names.get(field.name)
-            if table is not None and old in table.column_names:
+            if old in read:
                 chunks = [_shaped(chunk, field.type) for chunk in table[old].chunks]
                 columns.append(pa.chunked_array(chunks, field.type))
             elif makes_pixels and field.name == self._pixel:
@@ -257,9 +256,9 @@ class _Reader:
 
     def _theirs(self, names):
         """Those of the names that this catalog has, as it calls them."""
-        found = []
+        found, known = [], dict.fromkeys(self.schema.names)
         for name in names:
-            top, steps = split(name, self.schema.names)
+            top, steps = split(name, known)
             old = self._names.get(top)
             if old is not None and has(self._reader.schema.field(old).type, steps):
                 found.append(".".join([old, *steps]))

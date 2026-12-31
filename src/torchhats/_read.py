@@ -7,10 +7,12 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from . import _sky
-from ._files import Far, Near, Pieces, again
+from ._files import Far, Near, Pieces, Windows, again
 from ._pages import Pages, joined_tables, joins
 
 PIXEL = "_healpix_29"
+# Columns with more bytes than this are unpacked in pieces, of about so many bytes, and are not read before that.
+_LARGE, _PIECE, _BUFFER = 1 << 28, 1 << 26, 1 << 20
 _ROW = "__row"
 
 
@@ -25,21 +27,19 @@ class File:
         self._about = pq.ParquetFile(source, pre_buffer=False)
         self.metadata = self._about.metadata
         self.schema = self._about.schema_arrow
-        self._paths = None
+        self._leaves = None
         self._pages = None
 
     def leaves(self, names):
         """The numbers of the columns of numbers that belong to some names."""
-        if self._paths is None:
-            schema = self.metadata.schema
-            self._paths = [schema.column(i).path for i in range(self.metadata.num_columns)]
-        wanted = set(names)
-        found = []
-        for i, path in enumerate(self._paths):
-            steps = path.split(".")
-            if path in wanted or any(".".join(steps[:n]) in wanted for n in range(1, len(steps))):
-                found.append(i)
-        return found
+        if self._leaves is None:
+            schema, found = self.metadata.schema, {}
+            for i in range(self.metadata.num_columns):
+                steps = schema.column(i).path.split(".")
+                for n in range(1, len(steps) + 1):
+                    found.setdefault(".".join(steps[:n]), []).append(i)
+            self._leaves = found
+        return sorted({i for name in names for i in self._leaves.get(name, ())})
 
     def size(self, group, names, unpacked=False):
         """How many bytes some columns of a group have."""
@@ -54,7 +54,7 @@ class File:
     def pages(self, group, leaves):
         """What knows the pages of some columns, or None if the file does not say where they are."""
         about = self.metadata.row_group(group)
-        if not all(about.column(i).has_offset_index for i in leaves):
+        if not leaves or not all(about.column(i).has_offset_index for i in leaves):
             return None
         if self._pages is None:
             self._pages = Pages(self.metadata, self._source.footer(), self._source)
@@ -64,21 +64,54 @@ class File:
         """Some columns of a group, and of those all rows or the sorted `rows`."""
         if not names or rows is not None and not len(rows):
             return self._about.read_row_groups([], columns=names)
-        if rows is not None and 2 * len(rows) <= self.metadata.row_group(group).num_rows:
-            leaves = self.leaves(names)
-            whole = {split(name, self.schema.names)[0] for name in names}
-            can_join = all(joins(self.schema.field(name).type) for name in whole)
-            if can_join and not self.is_small(group, names) and (pages := self.pages(group, leaves)):
-                return joined_tables(pages.read(group, leaves, rows))
+        about = self.metadata.row_group(group)
+        if rows is None or 2 * len(rows) > about.num_rows or self.is_small(group, names):
+            return self._whole(group, names, rows)
+        columns, known = {}, dict.fromkeys(self.schema.names)
+        for name in names:
+            columns.setdefault(split(name, known)[0], []).append(name)
+        # Small columns are not worth the search for their pages, and some catalogs have thousands of them.
+        small = self._source.small >> 5
+        large = [top for top, some in columns.items() if self.size(group, some) > small]
+        large = [name for top in large if joins(self.schema.field(top).type) for name in columns[top]]
+        leaves = self.leaves(large)
+        if (pages := self.pages(group, leaves)) is None:
+            return self._whole(group, names, rows)
+        pieces = self.size(group, names, unpacked=True) * len(rows) // about.num_rows // _LARGE + 1
+        if pieces > 1 < len(rows):
+            some = np.array_split(rows, min(pieces, len(rows)))
+            return pa.concat_tables([self.read(group, names, one) for one in some])
+        tables = pages.read(group, leaves, rows)
+        if rest := [name for name in names if name not in set(large)]:
+            tables.append(self._whole(group, rest, rows))
+        return joined_tables(tables)
+
+    def _whole(self, group, names, rows):
+        about = self.metadata.row_group(group)
+        extents = [_extent(about.column(i)) for i in self.leaves(names)]
+        is_large = self.size(group, names, unpacked=True) > _LARGE
+        how = {"buffer_size": _BUFFER} if is_large else {}
         if self.is_near:
             source = self._source.file
         else:
-            about = self.metadata.row_group(group)
-            source = Pieces(self._source, [_extent(about.column(i)) for i in self.leaves(names)])
+            source = (Windows if is_large else Pieces)(self._source, extents)
         # One of its own for each read, because several threads read at once.
-        file = pq.ParquetFile(source, metadata=self.metadata, pre_buffer=False)
-        table = file.read_row_group(group, columns=names)
-        return table if rows is None else table.take(pa.array(rows))
+        file = pq.ParquetFile(source, metadata=self.metadata, pre_buffer=False, **how)
+        if rows is None or not is_large:
+            table = file.read_row_group(group, columns=names)
+            return table if rows is None else table.take(pa.array(rows))
+        # Images of a few rows, for example, where the file has gigabytes in one group and no index of its pages.
+        size = max(about.num_rows * _PIECE // self.size(group, names, unpacked=True), 1)
+        found, first = [], 0
+        for batch in file.iter_batches(size, row_groups=[group], columns=names):
+            last = first + batch.num_rows
+            mine = rows[np.searchsorted(rows, first) : np.searchsorted(rows, last)] - first
+            if len(mine):
+                found.append(batch.take(pa.array(mine)))
+            if last > rows[-1]:
+                break
+            first = last
+        return pa.Table.from_batches(found)
 
     def groups(self, where):
         """The groups of rows that can have what `where` wants, by the least and largest numbers of their columns."""
@@ -230,8 +263,8 @@ class Reader:
         rows, known = found
         names = file.schema.names if names is None else list(dict.fromkeys(names))
         check(names, file.schema)
-        old = [] if known is None else [name for name in names if name in known.column_names]
-        new = [name for name in names if name not in old]
+        read = () if known is None else known.column_names
+        old, new = [name for name in names if name in read], [name for name in names if name not in read]
         if some is not None:
             rows = some if rows is None else rows[some]
             known = known.take(pa.array(some)) if old else None
@@ -292,7 +325,7 @@ class Sky:
 
 def split(name, names):
     """The column to which a name such as "lightcurve.mag" belongs, and the steps from there. Columns can have dots in
-    their names too."""
+    their names too. `names` is a dict for those who ask often, because some catalogs have thousands of columns."""
     top = name
     while top not in names:
         top, dot, _ = top.rpartition(".")
@@ -312,8 +345,9 @@ def has(kind, steps):
 
 def check(names, schema):
     """An error for names that are not there. A name can go into a struct, such as "lightcurve.mag"."""
+    known = dict.fromkeys(schema.names)
     for name in names:
-        top, steps = split(name, schema.names)
+        top, steps = split(name, known)
         if not has(schema.field(top).type, steps):
             raise KeyError(f"there is no column {name}, and {top} is a {schema.field(top).type}")
 
@@ -322,9 +356,9 @@ def shape(schema, names=None):
     """The columns and types that some names give. Of a struct, it has only the parts that somebody asked for."""
     names = schema.names if names is None else names
     check(names, schema)
-    wanted = {}
+    wanted, known = {}, dict.fromkeys(schema.names)
     for name in names:
-        top, steps = split(name, schema.names)
+        top, steps = split(name, known)
         wanted.setdefault(top, []).append(steps)
     return pa.schema([(top, _less(schema.field(top).type, paths)) for top, paths in wanted.items()])
 
@@ -342,7 +376,12 @@ def names_in(where, names):
     return [name for name in names if name in text]
 
 
+def below(tables):
+    """Tables below each other. Files of one catalog can differ in what may lack a value, as those of CDS do."""
+    return pa.concat_tables(tables, promote_options="permissive")
+
+
 def in_order(table, names):
     """Only what was asked for. Arrow has the columns in the order of the file."""
-    known = table.column_names
+    known = dict.fromkeys(table.column_names)
     return table.select(list(dict.fromkeys(split(name, known)[0] for name in names)))

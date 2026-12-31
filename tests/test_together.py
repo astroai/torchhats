@@ -202,7 +202,7 @@ def linked(files, tmp_path):
     }
     right = torchhats.write(tmp_path / "right", right, size=300)
     link = {"id": stars["id"][rows], "key": np.arange(2000) + 5, "ra": stars["ra"][rows], "dec": stars["dec"][rows]}
-    link = {name: column[:1500] for name, column in link.items()} | {"score": random.random(1500)}
+    link = {name: column[:1500] for name, column in link.items()} | {"_dist_arcsec": random.random(1500)}
     torchhats.write(tmp_path / "link", link, size=400, margin=None)
     place = tmp_path / "link/link/hats.properties"
     text = place.read_text().replace("=object", "=association")
@@ -210,7 +210,7 @@ def linked(files, tmp_path):
         "hats_col_assn_primary=id\nhats_col_assn_primary_assn=id\nhats_col_assn_join=key\nhats_col_assn_join_assn=key\n"
     )
     place.write_text(text)
-    wanted = dict(zip(link["id"].tolist(), zip(link["key"].tolist(), link["score"].tolist())))
+    wanted = dict(zip(link["id"].tolist(), zip(link["key"].tolist(), link["_dist_arcsec"].tolist())))
     return left, right, place, wanted
 
 
@@ -226,12 +226,17 @@ def test_join_through_an_association(linked, has_places):
         )
     link = torchhats.open(place.parent)
     assert (link._sky.ra is None) != has_places
-    batch = left.join(right, "right", through=link).read(["id", "right.key", "right_link.score"])
+    batch = left.join(right, "right", through=link).read(["id", "right.key", "right_link._dist_arcsec"])
     assert (
-        dict(zip(batch["id"].tolist(), zip(batch["right.key"].tolist(), batch["right_link.score"].tolist()))) == wanted
+        dict(zip(batch["id"].tolist(), zip(batch["right.key"].tolist(), batch["right_link._dist_arcsec"].tolist())))
+        == wanted
     )
     batch = left.join(right, "right", through=link, how="left").read(["id", "right.key"], fill={"right.key": -1})
     assert batch.rows == left.count() and (batch["right.key"] >= 0).sum() == len(wanted)
+    # Columns that are there already.
+    for pairs in (left.crossmatch(link, "x"), left.rename({"mag": "right.mag"}).crossmatch(right, "right")):
+        with pytest.raises(ValueError, match="two columns called (x._dist_arcsec|right.mag)"):
+            pairs.read()
     with pytest.raises(ValueError, match="no association"):
         left.join(right, "right", through=right)
     for wrong in ({}, {"on": "id", "through": link}):

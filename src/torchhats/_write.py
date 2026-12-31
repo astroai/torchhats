@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 import torch
 
 from . import _catalog, _sky
-from ._read import PIXEL
+from ._read import PIXEL, below
 from ._tensors import Batch, Ragged
 
 # Rows wait in memory until they have so many bytes, and then in files.
@@ -154,7 +154,7 @@ class _Piece:
     """Some of the rows in the order of the sky, in memory or in a file."""
 
     def __init__(self, tables, ra, dec, place):
-        table = pa.concat_tables(tables, promote_options="permissive")
+        table = below(tables)
         places = [table[name].combine_chunks().cast(pa.float64()) for name in (ra, dec)]
         if any(one.null_count for one in places):
             raise ValueError(f"{ra} or {dec} lacks some values, so these rows have no place on the sky")
@@ -272,9 +272,7 @@ class _Out:
 
         def written(part, ranges):
             tables = [piece.rows(ranges) for piece in pieces]
-            table = pa.concat_tables(
-                [one for one in tables if one.num_rows] or tables[:1], promote_options="permissive"
-            )
+            table = below([one for one in tables if one.num_rows] or tables[:1])
             if not table.num_rows:
                 return None
             if len(pieces) > 1:
@@ -314,7 +312,7 @@ class _Out:
         """Write in which part each value of a column is."""
         everything = _sky.ranges_of(0, np.arange(12))
         tables = [piece.rows(everything).select([PIXEL, column]) for piece in pieces]
-        table = pa.concat_tables(tables, promote_options="permissive")
+        table = below(tables)
         starts = np.array([pixel << 2 * (_sky.FINEST - order) for order, pixel in parts])
         at = np.searchsorted(starts, table[PIXEL].to_numpy(), "right") - 1
         for i, field in enumerate(("Norder", "Npix")):

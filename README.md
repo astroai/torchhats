@@ -24,7 +24,9 @@ for batch in catalog.batches(4096, columns, shuffle=True, seed=1):
 catalog.cone(ra=200.3, dec=-47.2, radius=0.02).read(columns)  # all of these rows as one batch
 ```
 
-`read` gives one batch, `table` one table of Arrow for pandas or polars, and `batches` a loop.
+`read` gives one batch, `table` one table of Arrow for pandas or polars, and `batches` a loop. Images and spectra are
+one tensor if the files say that they have a fixed size. Others are a `Ragged`, and lists of lists are one within another.
+`stacked()` makes a tensor of these if all have the same size.
 
 ## Some of the rows
 
@@ -62,7 +64,17 @@ gaia.join(curves, "curves", on="source_id")  # rows with the same number, at abo
 ```
 
 Pairs are a catalog too, with `batches`, `where`, `cone` and `crossmatch` with a third one. `how="left"` keeps rows without a
-neighbour. No pair is lost at the edges of files. The margin of a catalog makes that faster, and is not needed.
+neighbour, and `how="outer"` those of the second catalog too. No pair is lost at the edges of files. The margin of a catalog
+makes that faster, and is not needed.
+
+```python
+gaia.join(ztf, "ztf", through=link)  # pairs that an association catalog has
+stars.extension("photometry")  # more columns, from an extension of the collection
+stars.sample(dust, "dust")  # the values of a map at the places of the stars
+
+both = torchhats.concat([gaia, ztf.rename({"objectid": "source_id", "objra": "ra", "objdec": "dec"})])
+both.batches(4096, ["source_id", "ra", "dec", "bp_rp"], shuffle=True)  # rows of both. Those of ZTF lack bp_rp
+```
 
 `torchhats.match(ra, dec, other_ra, other_dec, arcsec)` does the same for tensors on any device, and
 `torchhats.separation` has the angle between places, with gradients.
@@ -132,11 +144,8 @@ read as a whole, and shuffled batches of it need `mix=1` and much memory.
 
 ## What LSDB does and this does not
 
-[LSDB](https://docs.lsdb.io) spreads work over many machines with Dask, and has data frames of pandas. It joins through
-association catalogs, joins by the nearest pixel (`merge_asof`), puts catalogs behind each other (`concat`), writes Lance,
-and draws maps. Its crossmatch also takes `how="outer"` and algorithms of one's own. Here, the rows of the second catalog without a partner are
-`ztf.crossmatch(gaia, "gaia", how="left").where(pc.field("gaia.source_id").is_null())`. A function for each file is a loop
-over `catalog[i].read()`.
+[LSDB](https://docs.lsdb.io) spreads work over many machines with Dask, and has data frames of pandas. It writes Lance, draws
+maps, and takes other algorithms for the crossmatch. A function for each file is a loop over `catalog[i].read()` here.
 
 ## Develop
 

@@ -8,6 +8,7 @@ import torch
 from torch.utils.data import DataLoader
 
 import torchhats
+from conftest import made_catalog
 from torchhats import _sky
 
 ROWS = 6000
@@ -173,6 +174,39 @@ def test_plain_files_and_other_places(tmp_path, table):
         torchhats.open(tmp_path / "nothing*.parquet")
     with pytest.raises(ValueError, match="HATS"):
         torchhats.open(files[0]).cone(0, 0, 1)
+
+
+def test_a_file_with_the_columns(tmp_path, table):
+    """Some have the names of folders as columns there, which are in no other file."""
+    place = made_catalog(tmp_path, table) / "stars/dataset/_common_metadata"
+    for more, wanted in ((None, table.schema), ("Norder", table.schema), ("new", None)):
+        schema = table.schema if more is None else table.schema.append(pa.field(more, pa.uint8()))
+        pq.write_metadata(schema, place)
+        assert torchhats.open(tmp_path).schema.equals(wanted or schema)
+    assert torchhats.open(tmp_path).cone(0, -10, 1).table(["id"]).num_rows
+    place.write_bytes(b"nothing")
+    assert torchhats.open(tmp_path).cone(0, -10, 1).table().schema.equals(table.schema)
+
+
+@pytest.mark.parametrize("suffix", [".parquet", "/"])
+def test_files_that_say_less_or_more_about_missing_values(tmp_path, table, suffix):
+    """CDS and others write "not null" into each file that has all values, and other files do not have that."""
+    root = made_catalog(tmp_path, table, suffix)
+    for i, place in enumerate(sorted((root / "stars/dataset").rglob("*.parquet"))):
+        rows = pq.read_table(place)
+        if i % 2:
+            fields = [field.with_nullable(rows[field.name].null_count > 0) for field in rows.schema]
+            rows = rows.cast(pa.schema(fields))
+        pq.write_table(rows.replace_schema_metadata({"file": str(i)}), place)
+    catalog = torchhats.open(root)
+    assert catalog.table().sort_by("id").equals(table.sort_by("id"))
+    cone = catalog.cone(0, -10, 40)
+    pairs = cone.crossmatch(catalog, "other", 60, neighbours=None, how="left").table(
+        ["id", "name", "other.name", "other.id"]
+    )
+    assert pairs.filter(pc.field("id") == pc.field("other.id")).num_rows == cone.count()
+    again = torchhats.write(tmp_path / "again", cone)
+    assert again.table(table.column_names).sort_by("id").equals(cone.table().sort_by("id"))
 
 
 def test_a_damaged_list_of_parts(tmp_path):

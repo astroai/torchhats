@@ -21,9 +21,10 @@ from torch.utils.data import IterableDataset, get_worker_info
 
 from . import _sky
 from ._files import again, texts
-from ._read import File, Part, Reader, Sky, shape
+from ._read import File, Part, Reader, Sky, below, shape
 from ._tensors import batch_of, joined
 
+_FOLDERS = {"Norder", "Dir", "Npix"}
 # What an association catalog says: the column of the first catalog, that of its own with the same values, that with the
 # values of the second one, and the column there.
 _JOINED = ("hats_col_assn_primary", "hats_col_assn_primary_assn", "hats_col_assn_join_assn", "hats_col_assn_join")
@@ -169,9 +170,11 @@ class Catalog:
             return None
         try:
             (text,) = texts(self._files, [f"{self._root}/dataset/_common_metadata"])
-            return pq.read_schema(pa.BufferReader(text)) if text else None
+            made = pq.read_schema(pa.BufferReader(text)) if text else None
         except (OSError, pa.ArrowException):
             return None
+        # Where the names of folders are columns there, it is not known whether the files have them too.
+        return None if made is None or not _FOLDERS.isdisjoint(made.names) else made
 
     def _schema_of_a_part(self):
         if self._example is None:
@@ -370,7 +373,7 @@ class Catalog:
         """All rows as a table of Arrow, for pandas, polars and others."""
         catalog = self if where is None else self.where(where)
         tables = list(_stream(catalog, [(part, None) for part in catalog.parts], columns, lambda table: table))
-        return pa.concat_tables(tables) if tables else shape(catalog.schema, columns).empty_table()
+        return below(tables) if tables else shape(catalog.schema, columns).empty_table()
 
     def _pixels(self):
         """The pixels of the finest order in which the rows are."""

@@ -1,7 +1,8 @@
 """Two catalogs side by side: rows that are close to each other on the sky, or that have the same number."""
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
+from functools import cached_property, partial
 from typing import NamedTuple
 
 import numpy as np
@@ -11,7 +12,7 @@ import pyarrow.compute as pc
 from . import _sky
 from ._catalog import _JOINED, Catalog
 from ._match import match
-from ._read import check, in_order, names_in, shape
+from ._read import below, check, in_order, names_in, shape, split
 
 # Groups of the first catalog are matched together until they have so many rows, because the second one is read for each.
 _TOGETHER = 1 << 18
@@ -52,12 +53,10 @@ class Near:
 class Same:
     """Pairs by the values of a column."""
 
-    def __init__(self, left, right, arcsec):
+    def __init__(self, left, right, arcsec, has_distance=True):
         if not arcsec > 0:
             raise ValueError("the distance is above 0")
-        self.left, self.right, self.arcsec = left, right, arcsec
-
-    has_distance = True
+        self.left, self.right, self.arcsec, self.has_distance = left, right, arcsec, has_distance
 
     def names(self, left, right):
         return [self.left, *left.columns()], [self.right, *right.columns()]
@@ -88,7 +87,7 @@ class Same:
                 column = pc.if_else(pc.is_nan(column), None, column)
             both.append(pa.table({"values": column}))
         try:
-            values = pa.concat_tables(both, promote_options="permissive")["values"]
+            values = below(both)["values"]
         except pa.ArrowException as error:
             kinds = f"{self.left} has the type {one.type}, and {self.right} the type {other.type}"
             raise TypeError(f"{kinds}, so no two of them are the same") from error
@@ -315,7 +314,8 @@ def linked(left, right, name, through, how, lists, arcsec):
     # The places of the two rows can be as far from each other as the catalog says.
     arcsec = max(arcsec, 1.01 * float(through.properties.get("hats_assn_max_separation") or 0))
     link = f"{name}_link"
-    first = paired(left, through, link, Same(names[0], names[1], arcsec), how, False)
+    # How far the association itself is does not matter, and those of LSDB have a column with the distance of the rows.
+    first = paired(left, through, link, Same(names[0], names[1], arcsec, has_distance=False), how, False)
     return paired(first, right, name, Same(f"{link}.{names[2]}", names[3], arcsec), how, False)
 
 
@@ -404,7 +404,7 @@ class _Rows:
                 self._pieces.append((reader, unit, found, count))
                 tables.append(table)
                 count += table.num_rows
-        self._keys = pa.concat_tables(tables) if tables else None
+        self._keys = below(tables) if tables else None
         self.count = count
 
     def keys(self, names, nothing):
@@ -430,7 +430,7 @@ class _Rows:
             if len(mine):
                 jobs.append(partial(reader.take, unit, found, new, None if len(mine) == stop - start else mine))
         tables = _all(lambda job: job(), jobs)
-        table = pa.concat_tables(tables) if tables else nothing(new) if new or not known else None
+        table = below(tables) if tables else nothing(new) if new or not known else None
         if known:
             keys = self._keys.select(known).take(pa.array(some))
             for name in known if table is not None else ():
@@ -492,7 +492,7 @@ class _PairReader:
         mine = None if names is None else self._split(names)[0]
         return sum(self._left.size(one, mine) for one in unit)
 
-    @property
+    @cached_property
     def schema(self):
         name = self._pairs.name
         others = [field.with_name(f"{name}.{field.name}") for field in self._pairs.right.schema]
@@ -500,7 +500,10 @@ class _PairReader:
             others.append(pa.field(f"{name}.{_DISTANCE}", pa.float64()))
         if self._pairs.lists:
             others = [pa.field(field.name, pa.large_list(field.type)) for field in others]
-        return pa.schema([*self._left.schema, *others])
+        made = pa.schema([*self._left.schema, *others])
+        if twice := [one for one, times in Counter(made.names).items() if times > 1]:
+            raise ValueError(f"there would be two columns called {', '.join(twice)}. Rename one of them before")
+        return made
 
     def _split(self, names):
         """The names of columns for each of the two catalogs, without the name of the second one, and whether somebody
@@ -509,8 +512,9 @@ class _PairReader:
         if names is None:
             return list(self._left.schema.names), list(self._pairs.right.schema.names), self._pairs.match.has_distance
         # A column of the first catalog can have a dot in its name too.
-        others = [name for name in names if name.startswith(start) and name not in self._left.schema.names]
-        mine = [name for name in names if name not in others]
+        left = set(self._left.schema.names)
+        others = [name for name in names if name.startswith(start) and name not in left]
+        mine = [name for name in names if not name.startswith(start) or name in left]
         others = [name.removeprefix(start) for name in others]
         if not self._pairs.match.has_distance:
             return mine, others, False
@@ -592,8 +596,8 @@ class _PairReader:
             distance = pa.array(found.arcsec, mask=np.isnan(found.arcsec))
             columns[f"{self._pairs.name}.{_DISTANCE}"] = self._listed(distance, found)
         # In the order in which somebody asked for them, where parts of a column come with the first one.
-        order = [next(made for made in columns if name == made or name.startswith(f"{made}.")) for name in names]
-        return pa.table({name: columns[name] for name in dict.fromkeys(order)})
+        order = dict.fromkeys(split(name, columns)[0] for name in names)
+        return pa.table({name: columns[name] for name in order})
 
     def _listed(self, column, found):
         if found.offsets is None:
