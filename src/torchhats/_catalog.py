@@ -10,6 +10,7 @@ import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from pathlib import PureWindowsPath
 
 import fsspec
 import numpy as np
@@ -359,7 +360,8 @@ class Catalog:
             raise ValueError(f"{place} describes no extension: it has no {missing[0]}")
         other = about["hats_assn_join_table_url"]
         how_to_open = {"library": self._library, "device": self._device}
-        if "://" in other or other.startswith("/"):
+        # Windows has places such as C:\catalogs, which do not begin with a slash.
+        if "://" in other or other.startswith("/") or PureWindowsPath(other).is_absolute():
             other = open(other, **how_to_open)
         else:
             other = _opened(files, f"{place.rpartition('/')[0]}/{other.strip('/')}", how_to_open)
