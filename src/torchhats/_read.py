@@ -14,6 +14,7 @@ from ._pages import Pages, joined_tables, joins
 PIXEL = "_healpix_29"
 # Columns with more bytes than this are unpacked in pieces, of about so many bytes, and are not read before that.
 _LARGE, _PIECE, _BUFFER = 1 << 28, 1 << 26, 1 << 20
+_WIDTHS = {"INT32": 4, "INT64": 8, "FLOAT": 4, "DOUBLE": 8}
 # To start threads takes longer than to read so many bytes, or to look at so many rows.
 _SMALL, _FEW = 1 << 20, 1 << 14
 _ROW = "__row"
@@ -46,10 +47,9 @@ class File:
         return sorted({i for name in names for i in self._leaves.get(name, ())})
 
     def size(self, group, names, unpacked=False):
-        """How many bytes some columns of a group have."""
+        """How many bytes some columns of a group have in the file, or about so many in memory."""
         about = self.metadata.row_group(group)
-        chunks = [about.column(i) for i in self.leaves(names)]
-        return sum(chunk.total_uncompressed_size if unpacked else chunk.total_compressed_size for chunk in chunks)
+        return sum((_unpacked if unpacked else _packed)(about.column(i)) for i in self.leaves(names))
 
     def is_small(self, group, names):
         """Whether columns are read as a whole faster than one finds the right pages."""
@@ -138,6 +138,15 @@ class File:
         return [group.id for group in fragment.subset(where, schema=schema).row_groups]
 
 
+def _packed(chunk):
+    return chunk.total_compressed_size
+
+
+def _unpacked(chunk):
+    # What the file calls the size without compression can still be much less than that of all numbers.
+    return max(chunk.total_uncompressed_size, chunk.num_values * _WIDTHS.get(chunk.physical_type, 0))
+
+
 def _extent(chunk):
     """Where the bytes of a column are."""
     start = chunk.data_page_offset
@@ -216,7 +225,9 @@ class Reader:
 
     def size(self, unit, names):
         """About how much memory a unit needs."""
-        return self.files[unit[0]].size(unit[1], self.schema.names if names is None else names, unpacked=True)
+        size = self.files[unit[0]].size(unit[1], self.schema.names if names is None else names, unpacked=True)
+        # Some of the rows of a large one come in pieces.
+        return size if self._where is None and not self._regions else min(size, _LARGE)
 
     def nothing(self, names):
         """A table without rows."""
