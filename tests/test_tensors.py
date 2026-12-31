@@ -245,3 +245,35 @@ def test_curves_that_are_missing():
         curve = batch_of(pa.table({"x": some}))["x"]
         assert curve.lengths.tolist() == [len(one["time"]) if one else 0 for one in some.to_pylist()]
         assert curve.values["mag"].tolist() == [mag for one in some.to_pylist() if one for mag in one["mag"]]
+
+
+def test_lists_of_things_with_parts():
+    """As the spaxels and images of MaNGA are."""
+    square = pa.list_(pa.list_(pa.float32(), 2), 2)
+    entry = pa.struct(
+        [("name", pa.string()), ("flux", square), ("at", pa.struct([("x", pa.int64()), ("y", pa.string())]))]
+    )
+    rows = [
+        [{"name": f"{i}{j}", "flux": [[i, j], [0, 1]], "at": {"x": 10 * i + j, "y": "a"}} for j in range(3)]
+        for i in range(4)
+    ]
+    for kind in (pa.list_(entry), pa.large_list(entry), pa.list_(entry, 3)):
+        array = pa.array(rows, kind)
+        for some, wanted in ((array, rows), (array.slice(1, 2), rows[1:3])):
+            batch = batch_of(pa.table({"x": some})).in_library("torch")
+            made = batch["x"]
+            assert list(made.values) == ["name", "flux", "at.x", "at.y"] and len(made) == len(wanted)
+            assert made.values["name"] == [one["name"] for row in wanted for one in row]
+            assert made.values["at.x"].tolist() == [one["at"]["x"] for row in wanted for one in row]
+            assert made.stacked()["flux"].shape == (len(wanted), 3, 2, 2)
+            assert made[1]["flux"].tolist() == [one["flux"] for one in wanted[1]]
+            again = joined([batch, batch.take([0])])["x"]
+            assert again[len(wanted)]["at.y"] == ["a"] * 3 and len(again) == len(wanted) + 1
+            assert table_of(batch)["x"].type.field("flux").type.value_type == square
+    texts = batch_of(pa.table({"x": pa.array([["a", "b"], ["c", None]], pa.list_(pa.string(), 2))})).in_library("torch")
+    assert texts["x"][1] == ["c", None] and texts["x"].stacked() == [["a", "b"], ["c", None]]
+    curves = pa.array(
+        [[{"mag": [1, 2]}, {"mag": []}], [], [{"mag": [3]}]], pa.list_(pa.struct([("mag", pa.list_(pa.int32()))]))
+    )
+    curves = batch_of(pa.table({"x": curves}))["x"]
+    assert curves[0]["mag"].lengths.tolist() == [2, 0] and curves[2]["mag"][0].tolist() == [3]

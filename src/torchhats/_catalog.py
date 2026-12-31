@@ -96,7 +96,9 @@ def _hats(files, root, collection, how):
         if suffix != "/":
             place += suffix
         parts.append(Part(place, order, pixel, suffix == "/", properties.get("dataproduct_type") == "margin"))
-    return Catalog(files, parts, properties, **how)
+    made = Catalog(files, parts, properties, **how)
+    made._root = root
+    return made
 
 
 def _cells_in(rows, place):
@@ -131,7 +133,7 @@ class Catalog:
         self.properties = properties or {}
         self._sky = Sky(self.properties)
         self._library, self._device = library, device
-        self._collection = None
+        self._root = self._collection = None
         self._regions, self._where = (), None
         self._is_whole = True
         # It says what the columns are, also after a search that leaves no parts.
@@ -158,10 +160,23 @@ class Catalog:
     def schema(self):
         """The columns and their types, as Arrow has them."""
         if not self._types:
-            if self._example is None:
-                raise ValueError("the catalog has no parts at all, so nobody knows its columns")
-            self._types.append(self._reader(self._example).schema)
+            self._types.append(self._common_schema() or self._schema_of_a_part())
         return self._types[0]
+
+    def _common_schema(self):
+        """What a small file of the catalog says, because some servers can only send whole files with rows."""
+        if self._root is None:
+            return None
+        try:
+            (text,) = texts(self._files, [f"{self._root}/dataset/_common_metadata"])
+            return pq.read_schema(pa.BufferReader(text)) if text else None
+        except (OSError, pa.ArrowException):
+            return None
+
+    def _schema_of_a_part(self):
+        if self._example is None:
+            raise ValueError("the catalog has no parts at all, so nobody knows its columns")
+        return self._reader(self._example).schema
 
     def __getitem__(self, i):
         """The same catalog with some of its parts only."""

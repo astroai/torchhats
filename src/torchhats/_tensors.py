@@ -441,6 +441,9 @@ def _column(column, name, fill, valid):
             is_there = pa.array(np.repeat(_bits(array), kind.list_size))
             entries = pc.if_else(is_there, entries, pa.scalar(None, entries.type))
         values = _column(entries, name, fill, inner)
+        if not isinstance(values, torch.Tensor):
+            # Lists of the same length, but not of numbers.
+            return Ragged(_flat({"": values}), torch.arange(len(array) + 1) * kind.list_size)
         if inner:
             valid[name] = inner[name].view(len(array), kind.list_size)
         return values.view(len(array), kind.list_size, *values.shape[1:])
@@ -506,11 +509,21 @@ def _offsets(array, name):
 def _lists(array, name, fill):
     values, offsets = _offsets(array, name)
     if pa.types.is_struct(values.type):
-        parts = {
-            field.name: _entries(values.field(i), f"{name}.{field.name}", fill) for i, field in enumerate(values.type)
-        }
-        return Ragged(parts, offsets)
+        fields = values.flatten() if values.null_count else [values.field(i) for i in range(values.type.num_fields)]
+        parts = {field.name: _entries(part, f"{name}.{field.name}", fill) for field, part in zip(values.type, fields)}
+        return Ragged(_flat(parts), offsets)
     return Ragged(_entries(values, name, fill), offsets)
+
+
+def _flat(parts):
+    """The parts of the entries of a list. Those of parts get both names with a dot."""
+    made = {}
+    for name, part in parts.items():
+        if isinstance(part, Batch):
+            made |= {f"{name}.{inner}" if name else inner: one for inner, one in _flat(part).items()}
+        else:
+            made[name] = part
+    return made.get("", made) if len(made) == 1 else made
 
 
 def _entries(array, name, fill):
