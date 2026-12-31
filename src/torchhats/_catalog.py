@@ -442,8 +442,8 @@ class Batches(IterableDataset):
     even: all processes of `share` get the same number of rows, and so of batches. Up to `count - 1` rows are left out,
         others in each epoch if they are shuffled. For that, all files are opened at first, and with `where` or a region,
         the columns are read that these need.
-    steps: each process gets so many batches, whatever the catalog has. It goes through its rows again if they are not
-        enough, and an epoch ends early if they are too many.
+    steps: each process gets so many batches, whatever the catalog has. After its last row it starts again, in another
+        order if they are shuffled, and an epoch ends early if there are too many rows.
     ahead: so many batches are ready before they are needed.
     """
 

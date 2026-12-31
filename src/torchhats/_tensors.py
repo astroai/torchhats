@@ -18,32 +18,50 @@ class Ragged:
     `values` is a tensor, or a dict of tensors if each entry has several numbers.
     """
 
-    __slots__ = ("_library", "_offsets", "_values")
+    __slots__ = ("_device", "_given", "_library", "_offsets", "_values")
 
-    def __init__(self, values, offsets, library="torch"):
+    def __init__(self, values, offsets, library="torch", device=None):
+        # These are tensors for all libraries. Those of JAX are made of them once somebody needs them.
         self._values = values
         self._offsets = offsets
-        self._library = library
+        self._library, self._device = library, device
+        self._given = None
 
     @property
     def values(self):
-        return _each(self._values, self._give, texts=True)
+        return self._both()[0]
 
     @property
     def offsets(self):
+        return self._both()[1]
+
+    def _both(self):
+        if self._given is not None:
+            return self._given
         offsets = self._offsets
         if self._library == "jax" and offsets[-1] < 1 << 31:
             # JAX often has 32 bits only, and that is enough here.
             offsets = offsets.int()
-        return self._give(offsets)
+        found = _each(self._values, self._give, texts=True), self._give(offsets)
+        if self._library == "jax":
+            self._given = found
+        return found
 
     def _give(self, tensor):
-        return given(tensor, self._library)
+        return given(tensor, self._library, self._device)
+
+    def _like(self, values, offsets):
+        return Ragged(values, offsets, self._library, self._device)
 
     def in_library(self, library, device=None):
-        """The same lists for "torch", "numpy" or "jax"."""
-        made = self.to(device) if library == "torch" and device is not None else self
-        return Ragged(_each(made._values, _texts, texts=True), made._offsets, library)
+        """The same lists for "torch", "numpy" or "jax", on a device of it."""
+        if library == "torch":
+            made = self if device is None else self.to(device)
+            return Ragged(_each(made._values, _texts, texts=True), made._offsets)
+        made = Ragged(_each(self._values, _texts, texts=True), self._offsets, library, device)
+        # Now, so that they are on their way to the device before somebody waits for them.
+        made._both()
+        return made
 
     def __len__(self):
         return len(self._offsets) - 1
@@ -57,7 +75,7 @@ class Ragged:
             offsets = self._offsets[start : max(start, stop) + 1]
             first, last = int(offsets[0]), int(offsets[-1])
             values = _each(self._values, lambda values: values[first:last], texts=True)
-            return Ragged(values, offsets - offsets[0], self._library)
+            return self._like(values, offsets - offsets[0])
         if not -len(self) <= i < len(self):
             raise IndexError(f"list {i} of {len(self)}")
         i %= len(self)
@@ -74,9 +92,9 @@ class Ragged:
         entries = (starts - offsets[:-1]).repeat_interleave(counts, output_size=count)
         entries += torch.arange(count, device=rows.device)
         if not self._has_names():
-            return Ragged(_taken(self._values, entries), offsets, self._library)
+            return self._like(_taken(self._values, entries), offsets)
         made = _done(lambda values: _taken(values, entries), list(self._values.values()), count > _MANY)
-        return Ragged(dict(zip(self._values, made)), offsets, self._library)
+        return self._like(dict(zip(self._values, made)), offsets)
 
     @property
     def lengths(self):
@@ -135,7 +153,7 @@ class Ragged:
         return self._change(_pinned)
 
     def _change(self, change):
-        return Ragged(_each(self._values, change, texts=True), change(self._offsets), self._library)
+        return self._like(_each(self._values, change, texts=True), change(self._offsets))
 
     def _has_names(self):
         return isinstance(self._values, dict)
@@ -445,8 +463,8 @@ def _struct(array, name, fill):
     for part, field in fields:
         lists = _lists(field, f"{name}.{part}", fill)
         if offsets is None:
-            offsets = lists.offsets
-        elif not torch.equal(offsets, lists.offsets):
+            offsets = lists._offsets
+        elif not torch.equal(offsets, lists._offsets):
             raise ValueError(f"the lists in {name} have different lengths")
-        parts[part] = lists.values
+        parts[part] = lists._values
     return Ragged(parts, offsets)
