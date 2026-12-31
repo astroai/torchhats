@@ -108,15 +108,18 @@ def _tables(rows):
 def table_of(columns):
     """Columns of tensors, arrays and lists as a table of Arrow."""
     valid = columns._valid if isinstance(columns, Batch) else {}
-    made = {}
-    for name, column in columns.items():
-        if isinstance(column, Ragged):
-            made[name] = _lists(column)
-        elif isinstance(column, (pa.Array, pa.ChunkedArray, list)):
-            made[name] = column
-        else:
-            made[name] = _array(column, valid.get(name))
-    return pa.table(made)
+    return pa.table({name: _arrow(column, valid.get(name)) for name, column in columns.items()})
+
+
+def _arrow(column, valid=None):
+    if isinstance(column, Ragged):
+        return _lists(column)
+    if isinstance(column, Batch):
+        made = table_of(column)
+        return pa.StructArray.from_arrays([one.combine_chunks() for one in made.columns], made.column_names)
+    if isinstance(column, (pa.Array, pa.ChunkedArray)):
+        return column
+    return pa.array(column) if isinstance(column, list) else _array(column, valid)
 
 
 def _numpy(column):
@@ -140,7 +143,7 @@ def _lists(column):
     offsets = pa.array(offsets, pa.int32() if made is pa.ListArray else pa.int64())
 
     def lists(values):
-        return made.from_arrays(offsets, pa.array(values) if isinstance(values, list) else _array(values))
+        return made.from_arrays(offsets, _arrow(values))
 
     if not column._has_names():
         return lists(column._values)

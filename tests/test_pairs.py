@@ -63,6 +63,9 @@ def known(distances, arcsec, neighbours, beyond=0.0):
     return found
 
 
+FILL = {"id": -1, "number": -1, "other.number": -1}
+
+
 def pairs_in(batch, name="other"):
     arcsec = batch[f"{name}._dist_arcsec"].tolist()
     return dict(zip(zip(batch["id"].tolist(), batch[f"{name}.number"].tolist()), arcsec))
@@ -170,9 +173,9 @@ def test_join(left, right, distances, table, others):
     wanted = {(int(one), i): distances[one, i] for i, one in enumerate(star) if distances[one, i] <= 10}
     pairs = left.join(right, "other", ("id", "star"))
     found = pairs_in(pairs.read(["id", "other.number", "other._dist_arcsec"]))
-    assert len(wanted) > 1000 and wanted.items() <= {pair: wanted.get(pair, 0) for pair in found}.items()
-    # Farther ones can be there or not, but the numbers are the same.
-    assert all(star[number] == one for one, number in found)
+    there = set(left.read(["id"])["id"].tolist())
+    wanted = {pair: arcsec for pair, arcsec in wanted.items() if pair[0] in there}
+    assert len(wanted) > 1000 and wanted.keys() == found.keys()
     assert np.allclose([found[pair] for pair in wanted], list(wanted.values()), atol=1e-7)
     everything = left.join(right, "other", ("id", "star"), arcsec=60, how="left", lists=True).read(
         ["id", "other.number"]
@@ -216,8 +219,87 @@ def test_three_catalogs(left, right, distances):
     one, two = known(distances, 3, 1), known(distances, 10, None)
     wanted = {(star, first, second) for star, first in one for other, second in two if other == star}
     assert set(zip(*(batch[name].tolist() for name in batch))) == wanted
-    with pytest.raises(TypeError, match="second catalog cannot be made of pairs"):
-        left.crossmatch(pairs, "three")
+
+
+def test_pairs_as_the_second_catalog(left, right, distances):
+    """Pairs of measurements and stars, and of those with the other stars around the measurements."""
+    pairs = right.crossmatch(left, "star", 3)
+    batch = left.crossmatch(pairs, "one", 10, neighbours=None).read(
+        ["id", "one.number", "one.star.id", "one.star.lightcurve.mag", "one._dist_arcsec", "one.star._dist_arcsec"]
+    )
+    nearest = {number: star for number, star in known(distances.T, 3, 1)}
+    found = list(zip(*(batch[name].tolist() for name in ("id", "one.number", "one.star.id"))))
+    wanted = {(star, number, nearest[number]) for star, number in known(distances, 10, None) if number in nearest}
+    assert len(found) == len(wanted) and set(found) == wanted
+    curves = left.read(["id", "lightcurve.mag"])
+    curves = dict(zip(curves["id"].tolist(), curves["lightcurve"].lengths.tolist()))
+    assert [curves[star] for _, _, star in found] == batch["one.star.lightcurve"].lengths.tolist()
+
+
+@pytest.mark.parametrize("neighbours", [1, 2, None])
+def test_rows_of_both_without_a_partner(left, right, table, others, distances, neighbours):
+    pairs = left.crossmatch(right, "other", 5, neighbours=neighbours, how="outer")
+    batch = pairs.read(["id", "other.number", "_ra", "_dec", "other._dist_arcsec", "_healpix_29"], fill=FILL)
+    found = sorted(zip(batch["id"].tolist(), batch["other.number"].tolist()))
+    wanted = known(distances, 5, neighbours)
+    alone = [(star, -1) for star in set(range(len(distances))) - {star for star, _ in wanted}]
+    alone += [(-1, number) for number in set(range(distances.shape[1])) - {number for _, number in wanted}]
+    # The catalog of stars has no rows in some parts of the sky.
+    there = set(left.read(["id"])["id"].tolist())
+    wanted = sorted(
+        [*(pair for pair in wanted if pair[0] in there), *(pair for pair in alone if pair[0] in {-1, *there})]
+    )
+    nobody = {number for _, number in wanted}
+    wanted = sorted([*wanted, *((-1, number) for number in range(distances.shape[1]) if number not in nobody)])
+    assert found == wanted
+    assert torch.equal(batch["_healpix_29"], torchhats.pixels(29, batch["_ra"], batch["_dec"]))
+    stars = table.sort_by("id")["ra"].to_numpy()
+    places = np.where(batch["id"] >= 0, stars[batch["id"]], others["ra"].to_numpy()[batch["other.number"]])
+    assert np.array_equal(batch["_ra"], places)
+    assert pairs.count() == len(found)
+
+
+def test_what_can_follow_an_outer_join(left, right, table, others):
+    pairs = left.join(right, "other", ("id", "star"), how="outer")
+    everything = pairs.table(
+        ["id", "parallax", "_ra", "_dec", "other.number", "other.mag", "lightcurve", "other.curve"]
+    )
+    names = ["id", "other.number"]
+    order = [(name, "ascending") for name in names]
+    is_in = _sky.Cone(0, -10, 0.1).has(everything["_ra"].to_numpy(), everything["_dec"].to_numpy())
+    assert 100 < is_in.sum() < len(is_in) and everything["id"].null_count > 100
+    cone = pairs.cone(0, -10, 0.1)
+    assert cone.table(names).sort_by(order) == everything.filter(is_in).select(names).sort_by(order)
+    # Conditions with columns of one catalog, of both, and of what is missing.
+    for where in (
+        pc.field("parallax") > 0,
+        pc.field("other.mag") > 0,
+        (pc.field("other.mag") > 0) | (pc.field("parallax") > 0),
+        pc.field("id").is_null(),
+        pc.field("other.number").is_null(),
+        pc.field("_dec") > 0,
+    ):
+        some = pairs.table(names, where=where).sort_by(order)
+        assert some.num_rows and some == everything.filter(where).select(names).sort_by(order)
+    batches = list(pairs.batches(500, names, shuffle=True, fill=FILL))
+    assert sum(batch.rows for batch in batches) == everything.num_rows
+    batch = pairs.read(["id", "lightcurve", "other.curve"], fill=FILL)
+    assert not batch["lightcurve"].lengths[batch["id"] < 0].any()
+
+
+def test_alone_in_units_of_any_size(others, tmp_path, monkeypatch):
+    """Many rows at the same places, of which each gets one, whatever is read together."""
+    twice = pa.concat_tables([others, others.set_column(2, "number", pa.array(np.arange(9000, 18000)))])
+    catalog = torchhats.write(tmp_path / "twice", twice, size=700, margin=10.0)
+    found = []
+    for together in (1, 1 << 18):
+        monkeypatch.setattr(_pairs, "_TOGETHER", together)
+        pairs = catalog.crossmatch(catalog, "other", 5, beyond=0.01, how="outer")
+        found.append(pairs.read(["number", "other.number"], fill=FILL))
+    assert len({tuple(sorted(zip(*(one[name].tolist() for name in one)))) for one in found}) == 1
+    numbers = found[0]["other.number"]
+    assert set(numbers.tolist()) == set(range(-1, 18000))
+    assert (numbers.unique(return_counts=True)[1][1:] >= 1).all()
 
 
 def test_edges_come_from_the_margin(others, tmp_path, monkeypatch):
@@ -282,7 +364,11 @@ def test_a_small_second_catalog_opens_few_files(left, others, tmp_path, monkeypa
 
 def test_wrong_pairs(left, right, tmp_path, table):
     with pytest.raises(ValueError, match="inner"):
-        left.crossmatch(right, "other", how="outer")
+        left.crossmatch(right, "other", how="right")
+    with pytest.raises(ValueError, match="lists"):
+        left.crossmatch(right, "other", how="outer", lists=True)
+    with pytest.raises(ValueError, match="two parts called other"):
+        left.crossmatch(right, "other").crossmatch(right, "other")
     with pytest.raises(ValueError):
         left.crossmatch(right, "other", 0)
     pq.write_table(table, tmp_path / "a.parquet")

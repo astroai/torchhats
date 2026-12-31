@@ -15,6 +15,7 @@ from ._match import Matches, match, separation
 from ._pairs import Pairs
 from ._sky import pixels
 from ._tensors import Batch, Ragged
+from ._together import concat
 from ._write import write
 
 __all__ = [
@@ -24,6 +25,7 @@ __all__ = [
     "Matches",
     "Pairs",
     "Ragged",
+    "concat",
     "match",
     "open",
     "pixels",

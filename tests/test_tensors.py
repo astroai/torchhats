@@ -7,6 +7,7 @@ import torch
 
 from torchhats import Batch, Ragged
 from torchhats._tensors import batch_of, joined
+from torchhats._write import table_of
 
 
 def lists(dtype=torch.float64):
@@ -157,3 +158,90 @@ def test_wrong_fills():
     for wrong in (300, 1.5):
         with pytest.raises(ValueError):
             batch_of(table, {"a": wrong, "c": False})
+
+
+@pytest.fixture
+def images():
+    """Three objects with images in some bands, each a list of rows, which are lists of numbers."""
+    random = np.random.default_rng(1)
+    return [random.normal(size=(count, 4, 5)) for count in (2, 0, 3)]
+
+
+def test_lists_of_lists(images):
+    kind = pa.struct([("band", pa.list_(pa.string())), ("flux", pa.list_(pa.list_(pa.list_(pa.float64()))))])
+    rows = [{"band": list("gri")[: len(one)], "flux": one.tolist()} for one in images]
+    table = pa.table({"id": [0, 1, 2], "image": pa.array(rows, kind)})
+    batch = batch_of(table).in_library("torch")
+    image = batch["image"]
+    assert image.values["band"] == list("grgri") and image.lengths.tolist() == [2, 0, 3]
+    whole = np.concatenate(images)
+    assert np.array_equal(image.values["flux"].stacked(), whole)
+    assert image[2]["band"] == list("gri") and np.array_equal(image[2]["flux"].stacked(), images[2])
+    assert np.array_equal(image[1:].values["flux"].stacked(), images[2])
+    last = image[2:].stacked()
+    assert last["band"] == [list("gri")] and np.array_equal(last["flux"][0], images[2])
+    assert "Ragged(5 lists, values=Ragged(20 lists" in repr(image)
+    some = batch.take([2, 0])["image"]
+    assert np.array_equal(some.values["flux"].stacked(), np.concatenate([images[2], images[0]]))
+    both = joined([batch, batch.take([1, 0])])["image"]
+    assert np.array_equal(both.values["flux"].stacked(), np.concatenate([whole, images[0]]))
+    assert np.array_equal(batch.in_library("numpy")["image"].values["flux"].stacked(), whole)
+    assert pickle.loads(pickle.dumps(batch))["image"].values["flux"].stacked().shape == (5, 4, 5)
+    moved = batch.to(torch.float32)["image"]
+    assert moved.values["flux"].stacked().dtype == torch.float32 and moved.values["band"] == list("grgri")
+    assert table_of(batch).cast(table.schema) == table
+    for work in (image.padded, lambda: image.reduce("sum"), image.to_nested):
+        with pytest.raises(TypeError, match="lists"):
+            work()
+    with pytest.raises(ValueError, match="from 0 to 3 entries"):
+        batch["image"].stacked()
+    with pytest.raises(TypeError, match="Ask for one of them"):
+        Ragged(image, torch.tensor([0, 3])).stacked()
+    assert Ragged(image.values["flux"], torch.tensor([0, 5])).stacked().shape == (1, 5, 4, 5)
+
+
+def test_columns_with_parts_of_several_kinds():
+    kind = pa.struct(
+        [("bytes", pa.binary()), ("size", pa.float32()), ("count", pa.int64()), ("lines", pa.list_(pa.int16()))]
+    )
+    rows = [
+        {"bytes": b"ab", "size": 1.5, "count": 3, "lines": [1, 2]},
+        None,
+        {"bytes": b"", "size": None, "count": 5, "lines": None},
+        {"bytes": None, "size": 2.5, "count": None, "lines": [7]},
+    ]
+    table = pa.table({"image": pa.array(rows, kind)})
+    batch = batch_of(table, {"image.count": -1})
+    assert not batch.is_ready()
+    batch = batch.in_library("torch")
+    image = batch["image"]
+    assert batch.rows == image.rows == 4 and image["bytes"] == [b"ab", None, b"", None]
+    assert image["count"].tolist() == [3, -1, 5, -1] and image.valid("count").tolist() == [True, False, True, False]
+    assert image["size"].isnan().tolist() == [False, True, True, False]
+    assert image["lines"].lengths.tolist() == [2, 0, 0, 1]
+    assert batch.part(2, 4)["image"]["lines"].values.tolist() == [7]
+    both = joined([batch, batch.take([3])])["image"]
+    assert both["count"].tolist() == [3, -1, 5, -1, -1] and both.valid("count").tolist()[-2:] == [False, False]
+    assert table_of(batch)["image"].to_pylist()[0] == rows[0]
+    with pytest.raises(TypeError, match="no single numbers"):
+        batch.valid("image")
+
+
+def test_vectors_that_are_missing():
+    kind = pa.list_(pa.float32(), 3)
+    array = pa.array([[1, 2, 3], [9, 9, 9], None, [4, None, 6], None], kind)
+    for some in (array, array.slice(1), array.slice(2, 2)):
+        batch = batch_of(pa.table({"x": some}))
+        wanted = [[np.nan if x is None else x for x in one or [None] * 3] for one in some.to_pylist()]
+        assert np.array_equal(batch["x"].numpy(), np.array(wanted, "f4"), equal_nan=True)
+        assert torch.equal(batch.valid("x"), ~batch["x"].isnan())
+    assert batch_of(pa.table({"x": pa.nulls(2, kind)}))["x"].shape == (2, 3)
+
+
+def test_curves_that_are_missing():
+    kind = pa.struct([("time", pa.list_(pa.float64())), ("mag", pa.list_(pa.float32()))])
+    array = pa.array([{"time": [1, 2], "mag": [3, 4]}, None, {"time": [5], "mag": [6]}, None], kind)
+    for some in (array, array.slice(1)):
+        curve = batch_of(pa.table({"x": some}))["x"]
+        assert curve.lengths.tolist() == [len(one["time"]) if one else 0 for one in some.to_pylist()]
+        assert curve.values["mag"].tolist() == [mag for one in some.to_pylist() if one for mag in one["mag"]]

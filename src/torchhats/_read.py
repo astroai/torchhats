@@ -66,7 +66,7 @@ class File:
             return self._about.read_row_groups([], columns=names)
         if rows is not None and 2 * len(rows) <= self.metadata.row_group(group).num_rows:
             leaves = self.leaves(names)
-            whole = {name if name in self.schema.names else name.split(".")[0] for name in names}
+            whole = {split(name, self.schema.names)[0] for name in names}
             can_join = all(joins(self.schema.field(name).type) for name in whole)
             if can_join and not self.is_small(group, names) and (pages := self.pages(group, leaves)):
                 return joined_tables(pages.read(group, leaves, rows))
@@ -117,6 +117,10 @@ class Part:
     def cells(self):
         """The pixels in which its rows can be. Those of a margin are around the pixel."""
         return _sky.with_neighbours(self.order, [self.pixel]) if self.is_margin else np.array([self.pixel])
+
+    def key(self):
+        """What tells it from other parts."""
+        return self.place
 
     def __repr__(self):
         return f"Part({self.place!r})" if self.order is None else f"Part(order={self.order}, pixel={self.pixel})"
@@ -172,9 +176,7 @@ class Reader:
 
     def nothing(self, names):
         """A table without rows."""
-        names = self.schema.names if names is None else names
-        check(names, self.schema)
-        return in_order(self.files[0].read(0, names, np.empty(0, np.int64)), names)
+        return shape(self.schema, names).empty_table()
 
     def find(self, unit):
         """Which rows of a unit are wanted: their sorted numbers, or None for all, and the columns that were read for
@@ -183,9 +185,9 @@ class Reader:
             return None, None
         file, group = self.files[unit[0]], unit[1]
         count = file.metadata.row_group(group).num_rows
-        names, places, has_pixels = [], [self._sky.ra, self._sky.dec], self._sky.pixel in file.schema.names
+        names, has_pixels = [], self._sky.pixel in file.schema.names
         for region in self._regions:
-            names += [self._sky.pixel] if has_pixels and isinstance(region, _sky.Ranges) else places
+            names += [self._sky.pixel] if has_pixels and isinstance(region, _sky.Ranges) else self._sky.columns()
         if self._where is not None:
             names += names_in(self._where, file.schema.names)
         names = list(dict.fromkeys(names))
@@ -197,7 +199,7 @@ class Reader:
             if has_pixels and isinstance(region, _sky.Ranges):
                 is_in &= _sky.within(self._sky.coarse(region.all), table[self._sky.pixel].to_numpy())
             else:
-                is_in &= region.has(*(table[name].to_numpy() for name in places))
+                is_in &= region.has(*self._sky.places(table))
         if not is_in.all():
             table, rows = table.filter(pa.array(is_in)), rows[is_in]
         if self._where is not None:
@@ -216,6 +218,10 @@ class Reader:
     def count(self, unit, found):
         """How many rows `find` has found."""
         return self.rows(unit) if found[0] is None else len(found[0])
+
+    def numbers(self, unit, found):
+        """The numbers of these rows within the unit, which are the same whatever else is wanted."""
+        return np.arange(self.rows(unit)) if found[0] is None else found[0]
 
     def take(self, unit, found, names=None, some=None):
         """A table with some columns, or all of them, of the rows that `find` has found, or of `some` of those, which
@@ -243,8 +249,25 @@ class Sky:
         self.ra = properties.get("hats_col_ra")
         self.dec = properties.get("hats_col_dec")
         self.pixel = properties.get("hats_col_healpix", PIXEL)
+        # Tables that link two catalogs can have pixels only, whose middles are good enough.
+        self.has_places = (
+            self.ra is not None
+            and self.dec is not None
+            or "hats_col_healpix" in properties
+            or properties.get("dataproduct_type") in ("association", "map")
+        )
         # So many bits less than those of the finest order do its pixels have.
         self.shift = 2 * (_sky.FINEST - int(properties.get("hats_col_healpix_order", _sky.FINEST)))
+
+    def columns(self):
+        """The names of the columns that `places` needs."""
+        return [self.pixel] if self.ra is None or self.dec is None else [self.ra, self.dec]
+
+    def places(self, table):
+        """The right ascensions and declinations of rows in degrees."""
+        if self.ra is None or self.dec is None:
+            return _sky.degrees_of(_sky.centers(_sky.FINEST - self.shift // 2, table[self.pixel].to_numpy()))
+        return table[self.ra].to_numpy(), table[self.dec].to_numpy()
 
     def finest(self, names):
         """The name of the column with pixels of the finest order, in a list that is empty without one."""
@@ -254,7 +277,7 @@ class Sky:
         """The pixels of the finest order for rows, from that column, or from their places."""
         if self.finest(table.column_names):
             return table[self.pixel].to_numpy()
-        return _sky.pixels(_sky.FINEST, *(table[name].to_numpy() for name in (self.ra, self.dec))).numpy()
+        return _sky.pixels(_sky.FINEST, *self.places(table)).numpy()
 
     def coarse(self, ranges):
         """Ranges of the finest order as those of the order that the column has."""
@@ -267,15 +290,50 @@ class Sky:
         return ranges << self.shift
 
 
+def split(name, names):
+    """The column to which a name such as "lightcurve.mag" belongs, and the steps from there. Columns can have dots in
+    their names too."""
+    top = name
+    while top not in names:
+        top, dot, _ = top.rpartition(".")
+        if not dot:
+            raise KeyError(f"there is no column {name}, but {', '.join(names)}")
+    return top, name[len(top) + 1 :].split(".") if top != name else []
+
+
+def has(kind, steps):
+    """Whether a type has a part."""
+    for step in steps:
+        if not pa.types.is_struct(kind) or kind.get_field_index(step) < 0:
+            return False
+        kind = kind.field(step).type
+    return True
+
+
 def check(names, schema):
     """An error for names that are not there. A name can go into a struct, such as "lightcurve.mag"."""
     for name in names:
-        kind = schema
-        for step in [name] if name in schema.names else name.split("."):
-            index = kind.get_field_index(step) if isinstance(kind, (pa.Schema, pa.StructType)) else -1
-            if index < 0:
-                raise KeyError(f"there is no column {name}, but {', '.join(schema.names)}")
-            kind = kind.field(index).type
+        top, steps = split(name, schema.names)
+        if not has(schema.field(top).type, steps):
+            raise KeyError(f"there is no column {name}, and {top} is a {schema.field(top).type}")
+
+
+def shape(schema, names=None):
+    """The columns and types that some names give. Of a struct, it has only the parts that somebody asked for."""
+    names = schema.names if names is None else names
+    check(names, schema)
+    wanted = {}
+    for name in names:
+        top, steps = split(name, schema.names)
+        wanted.setdefault(top, []).append(steps)
+    return pa.schema([(top, _less(schema.field(top).type, paths)) for top, paths in wanted.items()])
+
+
+def _less(kind, paths):
+    if [] in paths:
+        return kind
+    fields = [(field, [path[1:] for path in paths if path[0] == field.name]) for field in kind]
+    return pa.struct([(field.name, _less(field.type, some)) for field, some in fields if some])
 
 
 def names_in(where, names):
@@ -286,6 +344,5 @@ def names_in(where, names):
 
 def in_order(table, names):
     """Only what was asked for. Arrow has the columns in the order of the file."""
-    return table.select(
-        list(dict.fromkeys(name if name in table.column_names else name.split(".")[0] for name in names))
-    )
+    known = table.column_names
+    return table.select(list(dict.fromkeys(split(name, known)[0] for name in names)))
