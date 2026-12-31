@@ -161,6 +161,10 @@ class Reader:
                 return bool(((ranges[:, 0] <= known.max) & (ranges[:, 1] > known.min)).any())
         return True
 
+    def rows(self, unit):
+        """How many rows a unit has in the file."""
+        return self.files[unit[0]].metadata.row_group(unit[1]).num_rows
+
     def size(self, unit, names):
         """About how much memory a unit needs."""
         return self.files[unit[0]].size(unit[1], self.schema.names if names is None else names, unpacked=True)
@@ -210,7 +214,7 @@ class Reader:
 
     def count(self, unit, found):
         """How many rows `find` has found."""
-        return self.files[unit[0]].metadata.row_group(unit[1]).num_rows if found[0] is None else len(found[0])
+        return self.rows(unit) if found[0] is None else len(found[0])
 
     def take(self, unit, found, names=None, some=None):
         """A table with some columns, or all of them, of the rows that `find` has found, or of `some` of those, which
@@ -238,17 +242,28 @@ class Sky:
         self.ra = properties.get("hats_col_ra")
         self.dec = properties.get("hats_col_dec")
         self.pixel = properties.get("hats_col_healpix", PIXEL)
-        self._shift = 2 * (_sky.FINEST - int(properties.get("hats_col_healpix_order", _sky.FINEST)))
+        # So many bits less than those of the finest order do its pixels have.
+        self.shift = 2 * (_sky.FINEST - int(properties.get("hats_col_healpix_order", _sky.FINEST)))
+
+    def finest(self, names):
+        """The name of the column with pixels of the finest order, in a list that is empty without one."""
+        return [self.pixel] if not self.shift and self.pixel in names else []
+
+    def pixels(self, table):
+        """The pixels of the finest order for rows, from that column, or from their places."""
+        if self.finest(table.column_names):
+            return table[self.pixel].to_numpy()
+        return _sky.pixels(_sky.FINEST, *(table[name].to_numpy() for name in (self.ra, self.dec))).numpy()
 
     def coarse(self, ranges):
         """Ranges of the finest order as those of the order that the column has."""
-        if not self._shift:
+        if not self.shift:
             return ranges
-        return _sky.united(ranges[:, 0] >> self._shift, (ranges[:, 1] - 1 >> self._shift) + 1)
+        return _sky.united(ranges[:, 0] >> self.shift, (ranges[:, 1] - 1 >> self.shift) + 1)
 
     def fine(self, ranges):
         """The other way round."""
-        return ranges << self._shift
+        return ranges << self.shift
 
 
 def check(names, schema):

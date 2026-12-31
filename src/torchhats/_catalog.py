@@ -268,6 +268,15 @@ class Catalog:
         tables = list(_stream(catalog, [(part, None) for part in catalog.parts], columns, lambda table: table))
         return pa.concat_tables(tables) if tables else catalog._nothing(columns)
 
+    def _pixels(self):
+        """The pixels of the finest order in which the rows are."""
+        names = self._sky.finest(self.schema.names) if self.parts else []
+        return (
+            self._sky.pixels(self.table(names or [self._sky.ra, self._sky.dec]))
+            if self.parts
+            else np.empty(0, np.int64)
+        )
+
     def _nothing(self, columns):
         if not self.parts:
             raise ValueError("no part of the catalog is there")

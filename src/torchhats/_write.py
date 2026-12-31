@@ -72,7 +72,10 @@ def write(path, rows, name=None, *, ra=None, dec=None, size=1_000_000, margin=10
         about = {"dataproduct_type": "object"}
         out.catalog(name, about, [(part, _sky.ranges_of(part[0], [part[1]])) for part in parts], pieces)
         if margin:
-            edges = [(part, _edge(*part, np.radians(margin / 3600))) for part in parts]
+            around = (_sky.around(order, [pixel], np.radians(margin / 3600)) for order, pixel in parts)
+            edges = [
+                (part, _sky.without(some, _sky.ranges_of(part[0], [part[1]]))) for part, some in zip(parts, around)
+            ]
             about = {
                 "dataproduct_type": "margin",
                 "hats_primary_table_url": name,
@@ -215,20 +218,6 @@ def _parts(pieces, size):
         if not len(pixels):
             break
     return sorted(parts, key=lambda part: part[1] << 2 * (_sky.FINEST - part[0]))
-
-
-def _edge(order, pixel, radius):
-    """Ranges with all places outside of a pixel that are not farther from it than some radians."""
-    fine = max(min(_sky.order_for(radius), _sky.FINEST), 0)
-    if fine <= order:
-        around = _sky.with_neighbours(fine, [pixel >> 2 * (order - fine)])
-        return _sky.without(_sky.ranges_of(fine, around), _sky.ranges_of(order, [pixel]))
-    # The pixels along the four edges, and all that touch them.
-    side = np.arange(1 << (fine - order))
-    x = np.concatenate([side, side, side * 0, side * 0 + side[-1]])
-    y = np.concatenate([side * 0, side * 0 + side[-1], side, side])
-    edge = (pixel << 2 * (fine - order)) + _sky._with_gaps(x) + (_sky._with_gaps(y) << 1)
-    return _sky.without(_sky.ranges_of(fine, _sky.with_neighbours(fine, edge)), _sky.ranges_of(order, [pixel]))
 
 
 class _Out:

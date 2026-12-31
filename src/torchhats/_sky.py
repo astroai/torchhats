@@ -152,6 +152,20 @@ def order_for(radius):
     return min(order, FINEST)
 
 
+def around(order, pixels, radius, finest=FINEST):
+    """Ranges with everything that is not farther than some radians from pixels, and with these pixels. What it has more
+    than that gets less with the order `finest`."""
+    fine = max(min(order_for(radius), finest), 0)
+    if fine <= order:
+        return ranges_of(fine, with_neighbours(fine, np.asarray(pixels) >> 2 * (order - fine)))
+    # The fine pixels along the four edges, and all that touch them.
+    side = np.arange(1 << (fine - order))
+    x = np.concatenate([side, side, side * 0, side * 0 + side[-1]])
+    y = np.concatenate([side * 0, side * 0 + side[-1], side, side])
+    edges = (np.asarray(pixels)[:, None] << 2 * (fine - order)) + _with_gaps(x) + (_with_gaps(y) << 1)
+    return either(ranges_of(order, np.unique(pixels)), ranges_of(fine, with_neighbours(fine, edges.ravel())))
+
+
 # Ranges of pixels of the finest order: an array (n, 2) with the first one and that behind the last one, sorted and apart.
 
 
@@ -160,6 +174,14 @@ def ranges_of(order, pixels):
     pixels = np.asarray(pixels, np.int64)
     shift = 2 * (FINEST - order)
     return united(pixels << shift, (pixels + 1) << shift)
+
+
+def cells_of(order, ranges):
+    """The pixels of an order that have something of the ranges. It is the other way round of `ranges_of`."""
+    shift = 2 * (FINEST - order)
+    first, last = ranges[:, 0] >> shift, ranges[:, 1] - 1 >> shift
+    counts = last - first + 1
+    return np.unique(np.arange(counts.sum()) + np.repeat(first - (np.cumsum(counts) - counts), counts))
 
 
 def united(starts, stops):
@@ -180,6 +202,12 @@ def common(one, other):
     return np.stack([np.maximum(one[mine, 0], other[theirs, 0]), np.minimum(one[mine, 1], other[theirs, 1])], -1)
 
 
+def either(*ranges):
+    """What is in any of them."""
+    ranges = np.concatenate(ranges)
+    return united(*ranges[np.argsort(ranges[:, 0], kind="stable")].T)
+
+
 def without(one, other):
     """What is in the first and not in the second."""
     starts = np.append(0, other[:, 1])
@@ -190,6 +218,14 @@ def without(one, other):
 
 def within(ranges, pixels):
     """Which pixels of the finest order are in the ranges."""
+    if len(ranges) < len(pixels) and (pixels[1:] >= pixels[:-1]).all():
+        # Rows of a file are in this order, and it is faster to look for the ends of the ranges among them.
+        first, last = np.searchsorted(pixels, ranges[:, 0]), np.searchsorted(pixels, ranges[:, 1])
+        is_there = first < last
+        steps = np.zeros(len(pixels) + 1, np.int8)
+        steps[first[is_there]] = 1
+        steps[last[is_there]] -= 1
+        return np.cumsum(steps[:-1], dtype=np.int8).view(bool)
     at = np.searchsorted(ranges[:, 1], pixels, "right")
     found = at < len(ranges)
     found[found] = ranges[at[found], 0] <= pixels[found]
@@ -361,8 +397,7 @@ class Ranges(Region):
     """Pixels of HEALPix, such as those of a MOC."""
 
     def __init__(self, ranges):
-        ranges = np.asarray(ranges).astype(np.int64).reshape(-1, 2)
-        self.all = united(*ranges[np.argsort(ranges[:, 0])].T)
+        self.all = either(np.asarray(ranges).astype(np.int64).reshape(-1, 2))
 
     def touches(self, orders, pixels):
         shifts = 2 * (FINEST - orders)

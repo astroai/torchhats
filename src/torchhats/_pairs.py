@@ -1,5 +1,7 @@
 """Two catalogs side by side: rows that are close to each other on the sky, or that have the same number."""
 
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import NamedTuple
 
 import numpy as np
@@ -10,6 +12,15 @@ from ._catalog import Catalog
 from ._match import match
 from ._read import check, in_order, names_in
 
+# Groups of the first catalog are matched together until they have so many rows, because the second one is read for each.
+_TOGETHER = 1 << 18
+# Places with 32 bits are wrong by some hundredths of an arcsecond, so their pixels can be too.
+_ROUNDED = 0.2
+# A second catalog has only so few parts if it is worth to read where its rows are, before the first one.
+_FEW = 16
+_CELLS = 1 << 13
+# So many files of the second catalog are read at once for each group of the first one.
+_AT_ONCE = 4
 _ROW = "__row"
 _DISTANCE = "_dist_arcsec"
 
@@ -75,10 +86,9 @@ class Pairs(Catalog):
         for catalog in (left, right):
             if catalog._sky.ra is None or catalog._sky.dec is None or any(part.order is None for part in catalog.parts):
                 raise ValueError("only catalogs of HATS say where their rows are on the sky")
-        super().__init__(left._files, left.parts, left.properties, left._library, left._device)
-        self._collection, self._is_whole = left._collection, False
-        self.left, self.right, self.name = left, right, name
+        self.right, self.name = right, name
         self.match, self.how, self.lists = how_to_match, how, lists
+        self._radius = np.radians((how_to_match.arcsec + _ROUNDED) / 3600)
         margin = right.margin
         is_wide = margin is not None and float(margin.properties.get("hats_margin_threshold", 0)) >= how_to_match.arcsec
         self._edges = {(part.order, part.pixel): part for part in margin.parts} if is_wide else None
@@ -87,6 +97,36 @@ class Pairs(Catalog):
         self._others = [right.parts[i] for i in order]
         ranges = [_sky.ranges_of(part.order, [part.pixel])[0] for part in self._others]
         self._places = np.array(ranges, np.int64).reshape(-1, 2)
+        self._whole = _sky.united(*self._places.T)
+        self._near = _sky.Ranges(self._everything_near())
+        self.left = left
+        if how == "inner":
+            # Only rows near the second catalog can have a neighbour there, so the others are not read.
+            self.left = left.search(self._near)
+            if len(self._others) <= min(_FEW, len(self.left.parts) - 1):
+                # Its parts can be large and have little. Then it is worth to look where its rows are.
+                self._near = _sky.Ranges(self._everything_near(right._pixels()))
+                self.left = left.search(self._near)
+        super().__init__(left._files, self.left.parts, left.properties, left._library, left._device)
+        self._collection, self._is_whole = left._collection, False
+
+    def _everything_near(self, pixels=None):
+        """Ranges of all places from which a part of the second catalog, or one of its rows, is not too far."""
+        if pixels is not None:
+            order, cells = _cells(pixels, self._radius)
+            return _sky.ranges_of(order, _sky.with_neighbours(order, cells))
+        found = [self._whole]
+        orders, pixels = (
+            np.array([getattr(part, name) for part in self._others], np.int64) for name in ("order", "pixel")
+        )
+        for order in np.unique(orders):
+            some = pixels[orders == order]
+            # Those with others on all sides have nothing new around them, and most parts of a large survey are such.
+            outside = _sky.without(_sky.ranges_of(order, _sky.with_neighbours(order, some)), self._whole)
+            some = some[np.isin(some, _sky.with_neighbours(order, _sky.cells_of(order, outside)))]
+            if len(some):
+                found.append(_sky.around(order, some, self._radius, order + 5))
+        return _sky.either(*found)
 
     def search(self, region):
         left = self.left.search(region)
@@ -99,25 +139,19 @@ class Pairs(Catalog):
     def _reader(self, part):
         return _PairReader(self, part)
 
-    def _around(self, part, ra, dec):
-        """Readers for the rows of the second catalog that can belong to places in a part."""
-        radius = np.radians(self.match.arcsec / 3600)
-        # Not finer than needed, so that there are not many more pixels than places.
-        order = min(_sky.order_for(radius), min(part.order + 6, _sky.FINEST))
-        if order < 0:
-            wanted = _sky.ranges_of(0, np.arange(12))
-        else:
-            cells = np.unique(_sky.pixels(order, ra, dec).numpy())
-            wanted = _sky.ranges_of(order, _sky.with_neighbours(order, cells))
-        first = np.searchsorted(self._places[:, 1], wanted[:, 0], "right")
-        last = np.searchsorted(self._places[:, 0], wanted[:, 1], "left")
-        touched = np.unique(np.concatenate([np.arange(*some) for some in zip(first, last)]).astype(np.int64))
-        mine = _sky.ranges_of(part.order, [part.pixel])[0]
+    def _around(self, part, pixels):
+        """The parts of the second catalog that can have rows for places in some pixels of the finest order, each with a
+        catalog of these rows."""
+        order, cells = _cells(pixels, self._radius)
+        mine, wanted = (_sky.ranges_of(order, some) for some in (cells, _sky.with_neighbours(order, cells)))
+        at = np.searchsorted(wanted[:, 1], self._places[:, 0], "right")
+        touched = np.flatnonzero(np.append(wanted[:, 0], _sky.ranges_of(0, [11])[0, 1])[at] < self._places[:, 1])
         found = []
-        main = [i for i in touched if self._places[i, 0] <= mine[0] and mine[1] <= self._places[i, 1]]
+        main = [i for i in touched if self._places[i, 0] <= mine[0, 0] and mine[-1, 1] <= self._places[i, 1]]
         if main and len(touched) > 1 and self._edges is not None:
-            # One part has all of these places, and its margin what is around it.
-            outside = _sky.without(wanted, self._places[main])
+            # One part has all of these places, and its margin what is around it. That can also have rows of parts that
+            # this catalog does not have, for example a copy of a part of the sky, and those do not count.
+            outside = _sky.without(_sky.common(wanted, self._whole), self._places[main])
             other = self._others[main[0]]
             touched = main
             if (edge := self._edges.get((other.order, other.pixel))) is not None:
@@ -127,22 +161,45 @@ class Pairs(Catalog):
         for catalog, one, ranges in found:
             size = 1 << 2 * (_sky.FINEST - one.order)
             is_all = catalog is self.right and (ranges[:, 1] - ranges[:, 0]).sum() == size
-            yield (catalog if is_all else catalog._with(_regions=(*catalog._regions, _sky.Ranges(ranges))))._reader(one)
+            yield catalog if is_all else catalog._with(_regions=(*catalog._regions, _sky.Ranges(ranges))), one
+
+
+def _all(work, things):
+    """The same work for several things at once, in their order."""
+    things = list(things)
+    if len(things) < 2:
+        return [work(one) for one in things]
+    with ThreadPoolExecutor(min(len(things), _AT_ONCE), "torchhats") as pool:
+        return list(pool.map(work, things))
+
+
+def _cells(pixels, radius):
+    """An order, and the pixels of it that have some pixels of the finest order. Everything within a radius of them is in
+    these cells and those around them. They are as fine as that allows, but not very many."""
+    order = max(_sky.order_for(radius), 0)
+    cells = np.unique(pixels >> 2 * (_sky.FINEST - order))
+    while len(cells) > _CELLS and order:
+        order -= 1
+        cells = np.unique(cells >> 2)
+    return order, cells
 
 
 class _Rows:
-    """Rows of several groups, of one or more readers, one after another."""
+    """Some columns of the rows of several groups, pairs of a reader and a unit, one after another."""
 
-    def __init__(self, readers, names):
+    def __init__(self, groups, names):
         self._pieces, tables, count = [], [], 0
-        for reader in readers:
-            for unit in reader.units():
-                found = reader.find(unit)
-                table = reader.take(unit, found, names)
-                if table.num_rows:
-                    self._pieces.append((reader, unit, found, count))
-                    tables.append(table)
-                    count += table.num_rows
+
+        def read(group):
+            reader, unit = group
+            found = reader.find(unit)
+            return reader, unit, found, reader.take(unit, found, names)
+
+        for reader, unit, found, table in _all(read, groups):
+            if table.num_rows:
+                self._pieces.append((reader, unit, found, count))
+                tables.append(table)
+                count += table.num_rows
         self._keys = pa.concat_tables(tables) if tables else None
         self.count = count
 
@@ -154,12 +211,13 @@ class _Rows:
         some, places = np.unique(rows[rows >= 0], return_inverse=True)
         known = [name for name in names if self._keys is not None and name in self._keys.column_names]
         new = [name for name in names if name not in known]
-        tables = []
-        for i, (reader, unit, found, start) in enumerate(self._pieces):
+        jobs = []
+        for i, (reader, unit, found, start) in enumerate(self._pieces if new else ()):
             stop = self._pieces[i + 1][3] if i + 1 < len(self._pieces) else self.count
             mine = some[np.searchsorted(some, start) : np.searchsorted(some, stop)] - start
-            if len(mine) and new:
-                tables.append(reader.take(unit, found, new, None if len(mine) == stop - start else mine))
+            if len(mine):
+                jobs.append(partial(reader.take, unit, found, new, None if len(mine) == stop - start else mine))
+        tables = _all(lambda job: job(), jobs)
         table = pa.concat_tables(tables) if tables else nothing(new) if new or not known else None
         if known:
             keys = self._keys.select(known).take(pa.array(some))
@@ -185,7 +243,7 @@ class _Found(NamedTuple):
 
 
 class _PairReader:
-    """The pairs of one part, with what `Reader` can do. A part is one unit."""
+    """The pairs of one part, with what `Reader` can do. A unit is some of the units of the first catalog."""
 
     def __init__(self, pairs, part):
         self._pairs, self._part = pairs, part
@@ -193,11 +251,22 @@ class _PairReader:
         self._sample = None
 
     def units(self):
-        return [0]
+        found, count = [], _TOGETHER
+        for unit in self._left.units():
+            if count >= _TOGETHER:
+                found.append(())
+                count = 0
+            found[-1] += (unit,)
+            count += self._left.rows(unit)
+        return found
+
+    def rows(self, unit):
+        """How many rows the first catalog has for a unit. Nobody knows the number of pairs yet."""
+        return sum(self._left.rows(one) for one in unit)
 
     def size(self, unit, names):
-        mine, _, _ = self._split(names) if names is not None else (None, None, None)
-        return sum(self._left.size(unit, mine) for unit in self._left.units())
+        mine = None if names is None else self._split(names)[0]
+        return sum(self._left.size(one, mine) for one in unit)
 
     def _other(self):
         """Any part of the second catalog, for its columns."""
@@ -231,12 +300,19 @@ class _PairReader:
     def find(self, unit):
         pairs = self._pairs
         mine, others = pairs.match.names(pairs.left._sky, pairs.right._sky)
-        rows = _Rows([self._left], mine)
-        here = rows.keys(mine, self._left.nothing)
-        places = [here[name].to_numpy() for name in (pairs.left._sky.ra, pairs.left._sky.dec)]
-        other = _Rows(pairs._around(self._part, *places) if rows.count else (), others)
+        pixel = pairs.left._sky.finest(self._left.schema.names)
+        rows = _Rows([(self._left, one) for one in unit], mine + pixel)
+        here = rows.keys(mine + pixel, self._left.nothing)
+        pixels = pairs.left._sky.pixels(here)
+        near = np.flatnonzero(_sky.within(pairs._near.all, pixels))
+        around = pairs._around(self._part, pixels[near]) if len(near) else ()
+        readers = _all(lambda some: some[0]._reader(some[1]), around)
+        other = _Rows([(reader, one) for reader in readers for one in reader.units()], others)
         if other.count:
+            here = here.select(mine)
+            here = here if len(near) == rows.count else here.take(pa.array(near))
             left, right, arcsec = pairs.match.pairs(here, other.keys(others, None))
+            left = near[left]
         else:
             left, right, arcsec = np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0)
         if pairs.lists:

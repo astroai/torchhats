@@ -1,5 +1,6 @@
 """Which places of two lists are close to each other on the sky, on any device."""
 
+import math
 from typing import NamedTuple
 
 import torch
@@ -9,6 +10,12 @@ from ._sky import degrees
 _ARCSEC = 3600.0
 # Pairs that are compared at once, for the memory.
 _AT_ONCE = 1 << 24
+# So many places say how close to each other they are.
+_SAMPLE = 1 << 16
+# Smaller cubes would have too many numbers for 64 bits.
+_FINEST = 4e-6
+# An odd number with bits all over it, for a table by the numbers of cubes.
+_MIX = -7046029254386353131
 
 
 class Matches(NamedTuple):
@@ -62,6 +69,10 @@ def match(ra, dec, other_ra, other_dec, arcsec=1.0, *, neighbours=1, beyond=0.0)
     there = _places(other_ra, other_dec, here.device)
     with torch.no_grad():
         left, right, square = _pairs(here, there, arcsec, beyond)
+        if neighbours == 1:
+            least = square.new_full((len(here),), torch.inf).scatter_reduce_(0, left, square, "amin")
+            is_near = square == least.index_select(0, left)
+            left, right, square = left[is_near], right[is_near], square[is_near]
         # The nearest one first, and those with the same distance in the order of the second list.
         order = torch.argsort(right, stable=True)
         order = order[torch.argsort(square[order], stable=True)]
@@ -76,54 +87,83 @@ def match(ra, dec, other_ra, other_dec, arcsec=1.0, *, neighbours=1, beyond=0.0)
 
 def _pairs(here, there, arcsec, beyond):
     """All pairs that are close enough, and the squares of their distances through the sphere."""
-    device = here.device
-    none = torch.empty(0, dtype=torch.long, device=device)
-    if not len(here) or not len(there):
-        return none, none, none.to(torch.float64)
-    farthest = 2 * torch.sin(torch.deg2rad(torch.tensor(arcsec / _ARCSEC / 2, dtype=torch.float64))).item()
-    nearest = 2 * torch.sin(torch.deg2rad(torch.tensor(beyond / _ARCSEC / 2, dtype=torch.float64))).item()
-    # Cubes around all places. A place has neighbours in one or two of them along each axis. They are numbered so that
-    # those along z follow each other, and one search finds both.
-    edge = max(2 * farthest, 4e-6)
+    farthest, nearest = (2 * math.sin(math.radians(one / _ARCSEC / 2)) for one in (arcsec, beyond))
+    # Cubes around all places. The second list has its places in a table, by the cube of each. A place of the first list
+    # looks into its own cube, and into the next one along each axis if that is near enough.
+    edge = _edge(there, farthest)
     count = int(2.0 / edge) + 3
-
-    def cubes(places):
-        return ((places + 1) / edge + 1).long()
-
-    x, y, z = cubes(there).unbind(-1)
-    numbers, order = torch.sort((x * count + y) * count + z)
     room = farthest * (1 + 1e-9) + 1e-15
-    low, high = cubes(here - room), cubes(here + room)
-    found = []
-    for x_is_high in (False, True):
-        for y_is_high in (False, True):
-            # Places that are NaN have no neighbours.
-            is_new = here[:, 0].isfinite()
-            if x_is_high:
-                is_new &= high[:, 0] > low[:, 0]
-            if y_is_high:
-                is_new &= high[:, 1] > low[:, 1]
-            rows = is_new.nonzero()[:, 0]
-            column = (high if x_is_high else low)[rows, 0] * count + (high if y_is_high else low)[rows, 1]
-            first = torch.searchsorted(numbers, column * count + low[rows, 2])
-            number = torch.searchsorted(numbers, column * count + high[rows, 2], right=True) - first
-            some = number.nonzero()[:, 0]
-            rows, first, number = rows[some], first[some], number[some]
-            ends = number.cumsum(0)
-            start = 0
-            while start < len(rows):
-                before = ends[start - 1].item() if start else 0
-                stop = max(int(torch.searchsorted(ends, before + _AT_ONCE, right=True)), start + 1)
-                counts = number[start:stop]
-                left = rows[start:stop].repeat_interleave(counts)
-                shift = first[start:stop] - (ends[start:stop] - counts - before)
-                right = order[torch.arange(len(left), device=device) + shift.repeat_interleave(counts)]
-                square = (here[left] - there[right]).square().sum(-1)
-                is_near = square <= farthest**2
-                if beyond > 0:
-                    is_near &= square > nearest**2
-                found.append((left[is_near], right[is_near], square[is_near]))
-                start = stop
-    if not found:
-        return none, none, none.to(torch.float64)
+    low = _cubes(here - room, edge)
+    has_next = _cubes(here + room, edge) > low
+    # Places that are NaN have no neighbours.
+    rows = [here[:, 0].isfinite().nonzero()[:, 0]]
+    cubes = [_number(low, count).index_select(0, rows[0])]
+    for axis, step in enumerate((count * count, count, 1)):
+        for some, there_are in zip(list(rows), list(cubes)):
+            more = has_next[:, axis].index_select(0, some).nonzero()[:, 0]
+            rows.append(some.index_select(0, more))
+            cubes.append(there_are.index_select(0, more) + step)
+    rows, cubes = torch.cat(rows), torch.cat(cubes)
+    numbers = _number(_cubes(there, edge), count)
+    bits = min(max((4 * min(len(cubes), len(numbers))).bit_length(), 10), 26)
+    first, counts, order = _table(_slots(numbers, bits), _slots(cubes, bits), bits)
+    some = counts.nonzero()[:, 0]
+    rows, cubes, first, counts = (one.index_select(0, some) for one in (rows, cubes, first, counts))
+    ends = counts.cumsum(0)
+    found, start = [], 0
+    while start < len(rows) or not found:
+        before = ends[start - 1].item() if start else 0
+        stop = max(int(torch.searchsorted(ends, before + _AT_ONCE, right=True)), start + 1)
+        number = counts[start:stop]
+        shift = first[start:stop] - (ends[start:stop] - number - before)
+        entry = torch.arange(len(number), device=here.device).repeat_interleave(number)
+        left = rows[start:stop].index_select(0, entry)
+        at = torch.arange(len(entry), device=here.device) + shift.index_select(0, entry)
+        right = order.index_select(0, at)
+        square = (here.index_select(0, left) - there.index_select(0, right)).square().sum(-1)
+        is_near = square <= farthest**2
+        if beyond > 0:
+            is_near &= square > nearest**2
+        # Several cubes can have the same place in the table.
+        is_near &= numbers.index_select(0, right) == cubes[start:stop].index_select(0, entry)
+        found.append((left[is_near], right[is_near], square[is_near]))
+        start = stop
     return tuple(torch.cat(some) for some in zip(*found))
+
+
+def _cubes(places, edge):
+    return ((places + 1) / edge + 1).long()
+
+
+def _number(cubes, count):
+    x, y, z = cubes.unbind(-1)
+    return (x * count + y) * count + z
+
+
+def _edge(places, farthest):
+    """How large the cubes are. In large ones, few places need the next cube too, but each has more to compare."""
+    some = places[:: max(len(places) // _SAMPLE, 1)]
+    for times in (16, 8, 4):
+        edge = max(times * farthest, _FINEST)
+        _, counts = torch.unique(_number(_cubes(some, edge), int(2.0 / edge) + 3), return_counts=True)
+        # About how many others a place has in its cube.
+        if (counts * (counts - 1)).sum().item() * len(places) <= 3 * max(len(some), 1) ** 2:
+            return edge
+    return max(2 * farthest, _FINEST)
+
+
+def _slots(numbers, bits):
+    """Where numbers of cubes go in a table: the first bits of a product that mixes them well."""
+    return (numbers * _MIX >> (64 - bits)) & ((1 << bits) - 1)
+
+
+def _table(slots, wanted, bits):
+    """For each wanted slot, where its rows begin in an order, and how many there are, and that order."""
+    is_wanted = torch.zeros(1 << bits, dtype=torch.bool, device=slots.device).index_fill_(0, wanted, True)
+    rows = is_wanted.index_select(0, slots).nonzero()[:, 0]
+    slots, order = torch.sort(slots.index_select(0, rows), stable=True)
+    used, counts = torch.unique_consecutive(slots, return_counts=True)
+    table = torch.zeros((1 << bits, 2), dtype=torch.long, device=slots.device)
+    table[used] = torch.stack([counts.cumsum(0) - counts, counts], -1)
+    first, counts = table.index_select(0, wanted).unbind(-1)
+    return first, counts, rows.index_select(0, order)

@@ -156,6 +156,34 @@ def test_polygons_and_boxes_are_as_others_have_them():
     )
 
 
+def test_what_is_around_pixels():
+    """`around` has all places that are near enough to a pixel, and not many more."""
+    random = np.random.default_rng(5)
+    for order, radius in ((0, 1e-3), (2, 1e-2), (3, 0.3), (5, 1e-6), (9, 1e-7), (29, 1e-3)):
+        pixels = random.integers(0, 12 << 2 * order, 3)
+        size = 1 << 58 - 2 * order
+        inside = [some * size + random.integers(0, size, 3000) for some in pixels]
+        places = _sky.centers(29, np.concatenate(inside))
+        places = places + random.normal(size=places.shape) * radius / 3
+        near = places[np.linalg.norm(places - _sky.centers(29, np.concatenate(inside)), axis=1) < radius]
+        x, y, z = near.T
+        finest = torchhats.pixels(29, np.degrees(np.arctan2(y, x)), np.degrees(np.arctan2(z, np.hypot(x, y)))).numpy()
+        for more in ({}, {"finest": order + 3}):
+            found = _sky.around(order, pixels, radius, **more)
+            assert _sky.within(found, finest).all() and (np.diff(found.ravel()) > 0).all()
+            assert _sky.within(found, np.concatenate(inside)).all()
+
+
+def test_cells():
+    random = np.random.default_rng(6)
+    for order in (0, 3, 29):
+        cells = np.unique(random.integers(0, 12 << 2 * order, 5))
+        ranges = _sky.ranges_of(order, cells)
+        assert _sky.cells_of(order, ranges).tolist() == cells.tolist()
+        larger = max(order - 2, 0)
+        assert _sky.cells_of(larger, ranges).tolist() == np.unique(cells >> 2 * (order - larger)).tolist()
+
+
 def test_wrong_regions():
     for wrong in (
         lambda: _sky.Cone(0, 91, 1),

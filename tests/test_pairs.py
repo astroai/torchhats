@@ -8,7 +8,7 @@ import pytest
 import torch
 
 import torchhats
-from torchhats import _sky
+from torchhats import _pairs, _sky
 from torchhats._read import File
 
 
@@ -205,6 +205,50 @@ def test_edges_come_from_the_margin(others, tmp_path, monkeypatch):
         around = [place for place in opened if place != part.place]
         assert opened.count(part.place) == 2
         assert all("other_10arcs" in place for place in around) if is_enough else around
+
+
+def test_the_same_pairs_in_units_of_any_size(others, tmp_path, monkeypatch):
+    """Also if the second catalog has only some of its parts, of which the margin knows more."""
+    catalog = torchhats.write(tmp_path / "other", others, size=400, margin=60.0)
+    for right in (catalog, catalog[::2]):
+        found = set()
+        for together in (1, 500, 1 << 18):
+            monkeypatch.setattr(_pairs, "_TOGETHER", together)
+            batch = catalog.crossmatch(right, "b", 50, neighbours=None).read(["number", "b.number", "b._dist_arcsec"])
+            found.add(tuple(sorted(zip(*(batch[name].tolist() for name in batch)))))
+        assert len(found) == 1 and len(next(iter(found))) > 2000
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_a_second_catalog_with_holes(left, right, table, others, distances, seed):
+    """Stars just outside of the parts of the second catalog have neighbours in them."""
+    some = right[slice(seed, None, 3)] if seed else right[:5]
+    numbers = some.read(["number"])["number"].numpy()
+    far = np.full_like(distances, np.inf)
+    far[:, numbers] = distances[:, numbers]
+    for arcsec in (8, 3600):
+        wanted = known(far, arcsec, 2)
+        pairs = left.crossmatch(some, "other", arcsec, neighbours=2)
+        found = pairs_in(pairs.read(["id", "other.number", "other._dist_arcsec"]))
+        assert found.keys() == wanted.keys() and len(found) > 100
+        every = left.crossmatch(some, "other", arcsec, how="left").read(["id"])
+        assert every.rows == table.num_rows
+
+
+def _is_near(others):
+    return pa.array(_sky.Cone(0, -10, 0.05).has(others["ra"].to_numpy(), others["dec"].to_numpy()))
+
+
+def test_a_small_second_catalog_opens_few_files(left, others, tmp_path, monkeypatch):
+    small = torchhats.write(tmp_path / "small", others.filter(_is_near(others)))
+    opened = []
+    known = File.__init__
+    monkeypatch.setattr(File, "__init__", lambda self, *how: opened.append(how[1]) or known(self, *how))
+    pairs = left.crossmatch(small, "small", 10)
+    assert pairs.count() > 300
+    # The parts of the first catalog that are near, and not all 30.
+    assert len(pairs.parts) <= 4 and len(set(opened)) < 10
+    assert len(left.crossmatch(small, "small", 10, how="left").parts) == 30
 
 
 def test_wrong_pairs(left, right, tmp_path, table):

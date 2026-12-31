@@ -401,7 +401,7 @@ def _numbers(array, name, fill):
         raise TypeError(f"column {name} has the type {kind}, for which there are no tensors. Leave it out of `columns`")
     is_there = value = None
     if array.null_count:
-        is_there = torch.from_numpy(array.is_valid().to_numpy(zero_copy_only=False))
+        is_there = torch.from_numpy(_bits(array))
         if name in fill:
             value = fill[name]
         elif pa.types.is_floating(array.type):
@@ -421,7 +421,17 @@ def _numbers(array, name, fill):
     # No copy. Arrow made this memory for the table that was just read, and nobody else has it.
     values = pa.Array.from_buffers(array.type, len(array), [None, array.buffers()[1]], offset=array.offset)
     values = torch.from_dlpack(values)
-    return (values if is_there is None else values.masked_fill_(~is_there, value)), is_there
+    if is_there is not None:
+        # NumPy does it in this thread. PyTorch would start some more for each of those that read files.
+        np.putmask(values.numpy(), ~is_there.numpy(), value)
+    return values, is_there
+
+
+def _bits(array):
+    """Where an array of Arrow has values."""
+    first, count = array.offset, len(array)
+    bits = np.frombuffer(array.buffers()[0], np.uint8)[first >> 3 : (first + count + 7) >> 3]
+    return np.unpackbits(bits, count=(first & 7) + count, bitorder="little")[first & 7 :].view(bool)
 
 
 def _offsets(array, name):
