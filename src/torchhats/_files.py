@@ -1,5 +1,6 @@
 """Bytes of files, on a disk or on a server."""
 
+import bisect
 import io
 import time
 from functools import partial
@@ -11,6 +12,8 @@ _END = 1 << 18
 # Requests are not longer than this, because servers send several at once faster than one.
 _LONGEST = 1 << 23
 _AT_ONCE = 16
+# So much of a long column is in memory at once.
+_WINDOW = 1 << 26
 # Bytes between two pieces that cost less than another request.
 _GAP = 1 << 17
 
@@ -110,13 +113,10 @@ class Far:
         return data
 
 
-class Pieces(io.RawIOBase):
-    """Parts of a file that were read before, for pyarrow, which wants a file."""
+class _File(io.RawIOBase):
+    """What pyarrow wants to see of a file."""
 
-    def __init__(self, source, ranges):
-        self._source = source
-        self._pieces = dict(zip(ranges, source.read(ranges)))
-        self._at = 0
+    _at = 0
 
     def readable(self):
         return True
@@ -133,11 +133,41 @@ class Pieces(io.RawIOBase):
         return self._at
 
     def read(self, size=-1):
-        start, stop = self._at, self._at + size
-        self._at = stop
+        start, self._at = self._at, self._at + size
+        return self._between(start, self._at)
+
+
+class Pieces(_File):
+    """Parts of a file that were read before."""
+
+    def __init__(self, source, ranges):
+        self._source = source
+        self._pieces = dict(zip(ranges, source.read(ranges)))
+
+    def _between(self, start, stop):
         if (start, stop) in self._pieces:
             return self._pieces.pop((start, stop))
         return self._source.read([(start, stop)])[0]
+
+
+class Windows(_File):
+    """Long parts of a file. Somebody reads each of them from its start on, and only a little of it is in memory."""
+
+    def __init__(self, source, ranges):
+        self._source = source
+        self._ranges = sorted(ranges)
+        self._windows = [(start, memoryview(b"")) for start, _ in self._ranges]
+
+    def _between(self, start, stop):
+        i = bisect.bisect_right(self._ranges, start, key=lambda one: one[0]) - 1
+        first, known = self._windows[i]
+        if not first <= start <= stop <= first + len(known):
+            rest = known[start - first :] if first <= start < first + len(known) else memoryview(b"")
+            at = start + len(rest)
+            (more,) = self._source.read([(at, max(stop, min(at + _WINDOW, self._ranges[i][1])))])
+            first, known = start, memoryview(b"".join((rest, more))) if len(rest) else more
+            self._windows[i] = first, known
+        return known[start - first : stop - first]
 
 
 def _footer_size(end):

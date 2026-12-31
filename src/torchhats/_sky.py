@@ -32,6 +32,12 @@ def vectors(ra, dec):
     return np.stack([np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)], -1)
 
 
+def degrees_of(vectors):
+    """The right ascensions and declinations of vectors, in degrees."""
+    x, y, z = np.moveaxis(vectors, -1, 0)
+    return np.degrees(np.arctan2(y, x)) % 360, np.degrees(np.arctan2(z, np.hypot(x, y)))
+
+
 def distances(one, other):
     """Angles between unit vectors in radians, also right for tiny ones, where the cosine is not."""
     return 2 * np.arcsin(np.clip(np.linalg.norm(one - other, axis=-1) / 2, 0, 1))
@@ -199,6 +205,14 @@ def united(starts, stops):
     ends = np.maximum.accumulate(stops)
     is_new = np.append(True, starts[1:] > ends[:-1])
     return np.stack([starts[is_new], ends[np.append(is_new[1:], True)]], -1)
+
+
+def touched(ranges, starts, stops):
+    """Which of the ranges between some starts and stops have something of the other ones."""
+    at = np.searchsorted(ranges[:, 1], starts, "right")
+    found = at < len(ranges)
+    found[found] = ranges[at[found], 0] < stops[found]
+    return found
 
 
 def common(one, other):
@@ -409,10 +423,7 @@ class Ranges(Region):
 
     def touches(self, orders, pixels):
         shifts = 2 * (FINEST - orders)
-        at = np.searchsorted(self.all[:, 1], pixels << shifts, "right")
-        found = at < len(self.all)
-        found[found] = self.all[at[found], 0] < (pixels + 1 << shifts)[found]
-        return found
+        return touched(self.all, pixels << shifts, pixels + 1 << shifts)
 
     def ranges(self, order, pixel):
         return common(self.all, ranges_of(order, [pixel]))

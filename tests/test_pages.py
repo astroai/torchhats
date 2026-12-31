@@ -1,5 +1,6 @@
 import http.server
 import threading
+import time
 
 import fsspec
 import numpy as np
@@ -9,7 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import torchhats
-from torchhats import _files, _pages
+from torchhats import _files, _pages, _read
 from torchhats._read import File
 
 ROWS = 3000
@@ -299,3 +300,45 @@ def test_the_same_from_memory(paged, table, pages_only):
             assert batch.rows > 300
     one, other = (c.cone(0, -10, 0.05).table() for c in (here, there))
     assert one.equals(other)
+
+
+def images(count):
+    kind = pa.struct([("name", pa.string()), ("flux", pa.list_(pa.list_(pa.float32())))])
+    made = np.random.default_rng(0).normal(size=(count, 6, 50)).astype("f4").tolist()
+    return pa.array([None if i % 9 == 4 else {"name": str(i), "flux": one} for i, one in enumerate(made)], kind)
+
+
+@pytest.mark.parametrize("is_near", [True, False])
+def test_large_columns_in_pieces(server, tmp_path, is_near, monkeypatch):
+    """Images of a few rows, where the file has all of its images in one group of rows and no index of its pages."""
+    count = 1000
+    table = pa.table({"id": np.arange(count), "image": images(count), "x": np.arange(count) / 7})
+    place = tmp_path / "a.parquet"
+    pq.write_table(table, place, compression="none", use_dictionary=False, data_page_size=5000, write_batch_size=8)
+    for name, value in (("_LARGE", 100_000), ("_PIECE", 30_000), ("_BUFFER", 1000)):
+        monkeypatch.setattr(_read, name, value)
+    monkeypatch.setattr(_files, "_WINDOW", 50_000)
+    monkeypatch.setattr(_files, "_END", 1 << 10)
+    server.files = {"/a.parquet": place.read_bytes()}
+    catalog = torchhats.open(place if is_near else f"{server.address}/a.parquet")
+    for rows in (range(count), [0], [count - 1], [3, 4, 5, 700], range(200, 900)):
+        server.asked.clear()
+        assert catalog.table(where=pc.field("id").isin(list(rows))).equals(table.take(pa.array(list(rows))))
+        if not is_near:
+            asked = sum(stop - start for *_, start, stop in server.asked)
+            # Nothing comes from behind the last row. Before it, nobody knows where the rows are.
+            assert asked < 1.1 * place.stat().st_size * max(rows[-1] / count, 0.2)
+    assert catalog.table().equals(table)
+    assert catalog.read(["image.name"])["image"]["name"][3:6] == ["3", None, "5"]
+
+
+def test_pages_of_a_file_with_thousands_of_columns(tmp_path):
+    table = pa.table(
+        {f"x{i}": np.arange(3000) + i for i in range(1500)} | {"image": images(3000), "y.z": np.arange(3000)}
+    )
+    place = tmp_path / "a.parquet"
+    pq.write_table(table, place, write_page_index=True, use_dictionary=False)
+    file = File(fsspec.filesystem("file"), str(place))
+    begin = time.perf_counter()
+    found = file.read(0, table.column_names, np.array([5, 2000]))
+    assert found.select(table.column_names).equals(table.take(pa.array([5, 2000]))) and time.perf_counter() - begin < 5

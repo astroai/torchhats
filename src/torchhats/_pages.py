@@ -5,6 +5,10 @@ each page of a column is and which rows it has. This finds the pages with the ro
 small file of Parquet around them, which pyarrow then reads as any other. The pages themselves stay as they are.
 """
 
+from base64 import b64encode
+from itertools import groupby
+from typing import NamedTuple
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -129,8 +133,18 @@ def _written(kind, value):
 _VERSION, _SCHEMA, _ROWS, _GROUPS, _PAIRS = 1, 2, 3, 4, 5
 _ABOUT, _WHERE_PAGES, _SIZE_PAGES, _WHERE_VALUES, _SIZE_VALUES = 3, 4, 5, 6, 7
 _SIZE, _FIRST_PAGE, _DICTIONARY = 7, 9, 11
+_CHILDREN, _ARROW = 5, b"ARROW:schema"
 # type, encodings, path_in_schema, codec, num_values and the size when unpacked, which are true or too large for less pages
 _KEPT = (1, 2, 3, 4, 5, 6)
+
+
+class _Top(NamedTuple):
+    """A column of a table, which can have several columns of numbers."""
+
+    first: int
+    count: int
+    schema: bytes
+    pairs: bytes
 
 
 class Pages:
@@ -146,18 +160,18 @@ class Pages:
         self._source = source
         self._places = {}
         walk = _Walk(footer)
-        self._start = self._pairs = b""
-        self._groups = []
+        self._version = self._schema = b""
+        self._groups, self._tops = [], None
         for field, kind in walk.fields():
             at = walk.at
             if field == _GROUPS:
                 self._groups = [self._columns(walk) for _ in range(walk.size()[1])]
                 continue
             walk.value(kind)
-            if field in (_VERSION, _SCHEMA):
-                self._start += _field(field, kind, bytes(footer[at : walk.at]))
-            elif field == _PAIRS:
-                self._pairs = _field(field, kind, bytes(footer[at : walk.at]))
+            if field == _VERSION:
+                self._version = _field(field, kind, bytes(footer[at : walk.at]))
+            elif field == _SCHEMA:
+                self._schema = footer[at : walk.at]
         ends = [
             column[where][1] + column[size][1]
             for columns in self._groups
@@ -236,22 +250,60 @@ class Pages:
             ranges.append((start, int(offsets[0])))
             ranges += [(int(offsets[page]), int(offsets[page] + sizes[page])) for page in pages]
         data = self._source.read(ranges)
-        chunks = []
-        for column, firsts, pages, at in wanted:
-            pieces = data[at : at + 1 + len(pages)]
-            chunks.append((column, self._groups[group][column][_ABOUT][1], pieces, int(np.diff(firsts)[pages].sum())))
-        made = pq.ParquetFile(pa.BufferReader(self._around(chunks)))
         tables = []
-        for i, (column, firsts, pages, _) in enumerate(wanted):
-            path = made.metadata.row_group(i).column(column).path_in_schema
-            table = made.read_row_group(i, columns=[path], use_threads=False)
-            # The number of a row among those of the pages that were read.
-            before = np.append(0, np.cumsum(np.diff(firsts)[pages]))
-            page = np.searchsorted(firsts[pages], rows, "right") - 1
-            tables.append(table.take(pa.array(before[page] + rows - firsts[pages][page])))
+        # Each column of the table gets a file, because a group of rows says something about all numbers of its file, and
+        # some catalogs have thousands of columns.
+        for top, some in groupby(wanted, lambda one: self._top(one[0])):
+            some = list(some)
+            chunks = []
+            for column, firsts, pages, at in some:
+                pieces = data[at : at + 1 + len(pages)]
+                about = self._groups[group][column][_ABOUT][1]
+                chunks.append((column - top.first, about, pieces, int(np.diff(firsts)[pages].sum())))
+            made = pq.ParquetFile(pa.BufferReader(self._around(top, chunks)))
+            for i, (column, firsts, pages, _) in enumerate(some):
+                path = made.metadata.row_group(i).column(column - top.first).path_in_schema
+                table = made.read_row_group(i, columns=[path], use_threads=False)
+                # The number of a row among those of the pages that were read.
+                before = np.append(0, np.cumsum(np.diff(firsts)[pages]))
+                page = np.searchsorted(firsts[pages], rows, "right") - 1
+                tables.append(table.take(pa.array(before[page] + rows - firsts[pages][page])))
         return tables
 
-    def _around(self, chunks):
+    def _top(self, column):
+        """The column of the table that has a column of numbers."""
+        if self._tops is None:
+            self._tops = self._read_schema()
+        return self._tops[column]
+
+    def _read_schema(self):
+        walk = _Walk(self._schema)
+        elements = []
+        for _ in range(walk.size()[1]):
+            start = walk.at
+            children = walk.value(_STRUCT).get(_CHILDREN, (_I32, 0))[1]
+            elements.append((bytes(self._schema[start : walk.at]), children))
+        head = _Walk(elements[0][0]).value(_STRUCT) | {_CHILDREN: (_I32, 1)}
+        kinds = self._metadata.schema.to_arrow_schema()
+        has_kinds = _ARROW in (self._metadata.metadata or {})
+        tops, at = [], 1
+        for field in kinds:
+            start, count, missing = at, 0, 1
+            while missing:
+                children = elements[at][1]
+                count += not children
+                missing += children - 1
+                at += 1
+            schema = _list(_STRUCT, [_written(_STRUCT, head), *(one for one, _ in elements[start:at])])
+            pairs = b""
+            if has_kinds:
+                # What pyarrow has written there about the types, for this column alone.
+                pair = {1: (_BINARY, _ARROW), 2: (_BINARY, b64encode(pa.schema([field]).serialize()))}
+                pairs = _field(_PAIRS, _LIST, _list(_STRUCT, [_written(_STRUCT, pair)]))
+            tops += [_Top(len(tops), count, _field(_SCHEMA, _LIST, schema), pairs)] * count
+        return tops
+
+    def _around(self, top, chunks):
         """A small file with a group of rows for each chunk of a column, which has nothing for the other columns."""
         body, place, groups = [b"PAR1"], 4, []
         for column, about, pieces, rows in chunks:
@@ -261,15 +313,15 @@ class Pages:
                 new |= {_FIRST_PAGE: (_I64, place + len(pieces[0])), _DICTIONARY: (_I64, place)}
             else:
                 new[_FIRST_PAGE] = _I64, place
-            columns = [_written(_STRUCT, {2: (_I64, 0)})] * len(self._groups[0])
+            columns = [_written(_STRUCT, {2: (_I64, 0)})] * top.count
             columns[column] = _written(_STRUCT, {2: (_I64, 0), _ABOUT: (_STRUCT, new)})
             rest = _written(_STRUCT, {2: (_I64, size), 3: (_I64, rows)})
             groups.append(_field(1, _LIST, _list(_STRUCT, columns)) + rest)
             body += pieces
             place += size
         rows = sum(chunk[3] for chunk in chunks)
-        footer = self._start + _field(_ROWS, _I64, _signed(rows)) + _field(_GROUPS, _LIST, _list(_STRUCT, groups))
-        footer += self._pairs + b"\0"
+        footer = self._version + top.schema + _field(_ROWS, _I64, _signed(rows))
+        footer += _field(_GROUPS, _LIST, _list(_STRUCT, groups)) + top.pairs + b"\0"
         return b"".join([*body, footer, len(footer).to_bytes(4, "little"), b"PAR1"])
 
 

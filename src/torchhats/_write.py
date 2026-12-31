@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 import torch
 
 from . import _catalog, _sky
-from ._read import PIXEL
+from ._read import PIXEL, below
 from ._tensors import Batch, Ragged
 
 # Rows wait in memory until they have so many bytes, and then in files.
@@ -108,15 +108,18 @@ def _tables(rows):
 def table_of(columns):
     """Columns of tensors, arrays and lists as a table of Arrow."""
     valid = columns._valid if isinstance(columns, Batch) else {}
-    made = {}
-    for name, column in columns.items():
-        if isinstance(column, Ragged):
-            made[name] = _lists(column)
-        elif isinstance(column, (pa.Array, pa.ChunkedArray, list)):
-            made[name] = column
-        else:
-            made[name] = _array(column, valid.get(name))
-    return pa.table(made)
+    return pa.table({name: _arrow(column, valid.get(name)) for name, column in columns.items()})
+
+
+def _arrow(column, valid=None):
+    if isinstance(column, Ragged):
+        return _lists(column)
+    if isinstance(column, Batch):
+        made = table_of(column)
+        return pa.StructArray.from_arrays([one.combine_chunks() for one in made.columns], made.column_names)
+    if isinstance(column, (pa.Array, pa.ChunkedArray)):
+        return column
+    return pa.array(column) if isinstance(column, list) else _array(column, valid)
 
 
 def _numpy(column):
@@ -140,7 +143,7 @@ def _lists(column):
     offsets = pa.array(offsets, pa.int32() if made is pa.ListArray else pa.int64())
 
     def lists(values):
-        return made.from_arrays(offsets, pa.array(values) if isinstance(values, list) else _array(values))
+        return made.from_arrays(offsets, _arrow(values))
 
     if not column._has_names():
         return lists(column._values)
@@ -151,7 +154,7 @@ class _Piece:
     """Some of the rows in the order of the sky, in memory or in a file."""
 
     def __init__(self, tables, ra, dec, place):
-        table = pa.concat_tables(tables, promote_options="permissive")
+        table = below(tables)
         places = [table[name].combine_chunks().cast(pa.float64()) for name in (ra, dec)]
         if any(one.null_count for one in places):
             raise ValueError(f"{ra} or {dec} lacks some values, so these rows have no place on the sky")
@@ -269,9 +272,7 @@ class _Out:
 
         def written(part, ranges):
             tables = [piece.rows(ranges) for piece in pieces]
-            table = pa.concat_tables(
-                [one for one in tables if one.num_rows] or tables[:1], promote_options="permissive"
-            )
+            table = below([one for one in tables if one.num_rows] or tables[:1])
             if not table.num_rows:
                 return None
             if len(pieces) > 1:
@@ -311,7 +312,7 @@ class _Out:
         """Write in which part each value of a column is."""
         everything = _sky.ranges_of(0, np.arange(12))
         tables = [piece.rows(everything).select([PIXEL, column]) for piece in pieces]
-        table = pa.concat_tables(tables, promote_options="permissive")
+        table = below(tables)
         starts = np.array([pixel << 2 * (_sky.FINEST - order) for order, pixel in parts])
         at = np.searchsorted(starts, table[PIXEL].to_numpy(), "right") - 1
         for i, field in enumerate(("Norder", "Npix")):

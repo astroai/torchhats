@@ -24,7 +24,9 @@ for batch in catalog.batches(4096, columns, shuffle=True, seed=1):
 catalog.cone(ra=200.3, dec=-47.2, radius=0.02).read(columns)  # all of these rows as one batch
 ```
 
-`read` gives one batch, `table` one table of Arrow for pandas or polars, and `batches` a loop.
+`read` gives one batch, `table` one table of Arrow for pandas or polars, and `batches` a loop. Images and spectra are
+one tensor if the files say that they have a fixed size. Others are a `Ragged`, and lists of lists are one within another.
+`stacked()` makes a tensor of these if all have the same size.
 
 ## Some of the rows
 
@@ -62,7 +64,17 @@ gaia.join(curves, "curves", on="source_id")  # rows with the same number, at abo
 ```
 
 Pairs are a catalog too, with `batches`, `where`, `cone` and `crossmatch` with a third one. `how="left"` keeps rows without a
-neighbour. No pair is lost at the edges of files. The margin of a catalog makes that faster, and is not needed.
+neighbour, and `how="outer"` those of the second catalog too. No pair is lost at the edges of files. The margin of a catalog
+makes that faster, and is not needed.
+
+```python
+gaia.join(ztf, "ztf", through=link)  # pairs that an association catalog has
+stars.extension("photometry")  # more columns, from an extension of the collection
+stars.sample(dust, "dust")  # the values of a map at the places of the stars
+
+both = torchhats.concat([gaia, ztf.rename({"objectid": "source_id", "objra": "ra", "objdec": "dec"})])
+both.batches(4096, ["source_id", "ra", "dec", "bp_rp"], shuffle=True)  # rows of both. Those of ZTF lack bp_rp
+```
 
 `torchhats.match(ra, dec, other_ra, other_dec, arcsec)` does the same for tensors on any device, and
 `torchhats.separation` has the angle between places, with gradients.
@@ -81,10 +93,10 @@ neighbour. No pair is lost at the edges of files. The margin of a catalog makes 
 
 ## Missing values
 
-Floats are NaN where the file has no value. Whole numbers have nothing like that, so such a column is an error until
-`fill={"column": -1}` says what to put there. `batch.valid("column")` says which numbers are in the file. Within lists,
-`fill` takes the name `"lightcurve.g_flux"`. Days and times are whole numbers since 1970 in the unit of the file. Texts are
-lists of `str`.
+Floats are NaN where the file has no value, and so is a column that has no value and no type. Whole numbers have nothing
+like that, so such a column is an error until `fill={"column": -1}` says what to put there. `batch.valid("column")` says
+which numbers are in the file. Within lists, `fill` takes the name `"lightcurve.g_flux"`. Days and times are whole numbers
+since 1970 in the unit of the file. Texts are lists of `str`.
 
 ## Write
 
@@ -103,18 +115,18 @@ the first one, in milliseconds. LSDB 0.12 finds the same rows, but not all of th
 
 | | LSDB | torchhats |
 | --- | ---: | ---: |
-| 2,057,032 stars of Gaia DR3, 8 columns, as tensors | 207 | 133 |
-| the same in random order. LSDB gives whole files, and torchhats batches of 4096 | 337 | 301 |
-| 962,130 light curves of Gaia DR4, as tensors | 537 | 301 |
-| the same in random order | 858 | 605 |
-| a circle of 0.5° in Gaia DR3, 2523 stars | 156 | 30 |
-| a box, 2792 stars | 124 | 17 |
-| a polygon, 5495 stars | 138 | 38 |
-| a MOC, 1301 stars | 153 | 15 |
-| Gaia DR3 (2.1 million) and ZTF DR22 (3.0 million), nearest within 1″ | 771 | 523 |
-| write 2,057,032 stars, with a margin | 5288 | 769 |
+| 2,057,032 stars of Gaia DR3, 8 columns, as tensors | 225 | 97 |
+| the same in random order. LSDB gives whole files, and torchhats batches of 4096 | 388 | 343 |
+| 962,130 light curves of Gaia DR4, as tensors | 627 | 349 |
+| the same in random order | 1154 | 721 |
+| a circle of 0.5° in Gaia DR3, 2523 stars | 154 | 31 |
+| a box, 2792 stars | 145 | 17 |
+| a polygon, 5495 stars | 158 | 38 |
+| a MOC, 1301 stars | 180 | 12 |
+| Gaia DR3 (2.1 million) and ZTF DR22 (3.0 million), nearest within 1″ | 681 | 523 |
+| write 2,057,032 stars, with a margin | 5722 | 782 |
 
-The first crossmatch in a process takes LSDB 8.6 s, because it compiles code then, and torchhats 0.6 s. LSDB calculates in
+The first crossmatch in a process takes LSDB 9.3 s, because it compiles code then, and torchhats 1.0 s. LSDB calculates in
 the type of the columns, and ZTF has its places with 32 bits, which are only good for some hundredths of an arcsecond. Of its
 91,764 stars there, 7224 did not get the nearest object. torchhats calculates with 64 bits, and all of its 91,766 stars got
 the one that a tree of SciPy finds.
@@ -127,16 +139,14 @@ Circles on the sky from data.lsdb.io, once each, in seconds with the opening. Th
 | 858 objects of ZTF DR22, without their curves | 15.6 | 1.8 to 2.5 |
 | 390 light curves of Gaia DR4 | 18.6 | 1.5 to 2.6 |
 
-Files of ZTF DR22 have all of their rows in one group, up to 750,000 with 2.4 GB, and no index of pages. So a column of it is
-read as a whole, and shuffled batches of it need `mix=1` and much memory.
+Files of ZTF DR22 have all of their rows in one group, up to 750,000 with 2.4 GB, and no index of pages. So a few light curves
+need the columns from the start of the file up to their place. These come in pieces, which takes time and not much memory. For
+shuffled batches, whole groups are in memory, so they need `mix=1`. Images of the Multimodal Universe are often such too.
 
 ## What LSDB does and this does not
 
-[LSDB](https://docs.lsdb.io) spreads work over many machines with Dask, and has data frames of pandas. It joins through
-association catalogs, joins by the nearest pixel (`merge_asof`), puts catalogs behind each other (`concat`), writes Lance,
-and draws maps. Its crossmatch also takes `how="outer"` and algorithms of one's own. Here, the rows of the second catalog without a partner are
-`ztf.crossmatch(gaia, "gaia", how="left").where(pc.field("gaia.source_id").is_null())`. A function for each file is a loop
-over `catalog[i].read()`.
+[LSDB](https://docs.lsdb.io) spreads work over many machines with Dask, and has data frames of pandas. It writes Lance, draws
+maps, and takes other algorithms for the crossmatch. A function for each file is a loop over `catalog[i].read()` here.
 
 ## Develop
 

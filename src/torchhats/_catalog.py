@@ -10,6 +10,7 @@ import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from pathlib import PureWindowsPath
 
 import fsspec
 import numpy as np
@@ -21,9 +22,13 @@ from torch.utils.data import IterableDataset, get_worker_info
 
 from . import _sky
 from ._files import again, texts
-from ._read import File, Part, Reader, Sky
-from ._tensors import batch_of, joined
+from ._read import File, Part, Reader, Sky, below, shape
+from ._tensors import batch_of, batch_of_all, joined
 
+_FOLDERS = {"Norder", "Dir", "Npix"}
+# What an association catalog says: the column of the first catalog, that of its own with the same values, that with the
+# values of the second one, and the column there.
+_JOINED = ("hats_col_assn_primary", "hats_col_assn_primary_assn", "hats_col_assn_join_assn", "hats_col_assn_join")
 # So many bytes of rows are read ahead at most, but always one group.
 _MEMORY = 1 << 30
 
@@ -57,12 +62,17 @@ def open(path, library="torch", device=None, *, storage_options=None):
     root = root.rstrip("/")
     if root.endswith((".parquet", ".pq", ".parq")):
         return Catalog(files, [Part(root)], **how)
+    return _opened(files, root, how)
+
+
+def _opened(files, root, how):
+    """A collection or a catalog in a folder."""
     (text,) = texts(files, [f"{root}/collection.properties"])
     collection = _pairs_in(text) if text else None
     main = f"{root}/{collection['hats_primary_table_url'].strip('/')}" if collection else root
     made = _hats(files, main, collection or {}, how)
     if made is None:
-        raise FileNotFoundError(f"{path} is no catalog of HATS: it has no hats.properties")
+        raise FileNotFoundError(f"{root} is no catalog of HATS: it has no hats.properties")
     made._collection = root if collection else None
     return made
 
@@ -88,7 +98,9 @@ def _hats(files, root, collection, how):
         if suffix != "/":
             place += suffix
         parts.append(Part(place, order, pixel, suffix == "/", properties.get("dataproduct_type") == "margin"))
-    return Catalog(files, parts, properties, **how)
+    made = Catalog(files, parts, properties, **how)
+    made._root = root
+    return made
 
 
 def _cells_in(rows, place):
@@ -123,11 +135,12 @@ class Catalog:
         self.properties = properties or {}
         self._sky = Sky(self.properties)
         self._library, self._device = library, device
-        self._collection = None
+        self._root = self._collection = None
         self._regions, self._where = (), None
         self._is_whole = True
         # It says what the columns are, also after a search that leaves no parts.
         self._example = parts[0] if parts else None
+        self._types = []
         self._sizes = self._margin = None
 
     def _with(self, **changes):
@@ -136,9 +149,11 @@ class Catalog:
         made._is_whole, made._sizes = False, None
         return made
 
+    def _called(self):
+        return self.properties.get("obs_collection", self.parts[0].place if self.parts else "")
+
     def __repr__(self):
-        name = self.properties.get("obs_collection", self.parts[0].place if self.parts else "")
-        return f"<torchhats.{type(self).__name__} {name}: {len(self.parts)} parts>"
+        return f"<torchhats.{type(self).__name__} {self._called()}: {len(self.parts)} parts>"
 
     def _reader(self, part):
         return Reader(self._files, part, self._sky, self._regions, self._where)
@@ -146,23 +161,50 @@ class Catalog:
     @property
     def schema(self):
         """The columns and their types, as Arrow has them."""
-        return self._any_reader().schema
+        if not self._types:
+            self._types.append(self._common_schema() or self._schema_of_a_part())
+        return self._types[0]
 
-    def _any_reader(self):
+    def _common_schema(self):
+        """What a small file of the catalog says, because some servers can only send whole files with rows."""
+        if self._root is None:
+            return None
+        try:
+            (text,) = texts(self._files, [f"{self._root}/dataset/_common_metadata"])
+            made = pq.read_schema(pa.BufferReader(text)) if text else None
+        except (OSError, pa.ArrowException):
+            return None
+        # Where the names of folders are columns there, it is not known whether the files have them too.
+        return None if made is None or not _FOLDERS.isdisjoint(made.names) else made
+
+    def _schema_of_a_part(self):
         if self._example is None:
             raise ValueError("the catalog has no parts at all, so nobody knows its columns")
-        return self._reader(self._example)
+        return self._reader(self._example).schema
 
     def __getitem__(self, i):
         """The same catalog with some of its parts only."""
         parts = self.parts[i]
-        return self._with(parts=parts if isinstance(parts, list) else [parts])
+        return self._only(parts if isinstance(parts, list) else [parts])
+
+    def _only(self, parts):
+        return self._with(parts=parts)
+
+    def _within(self, ranges):
+        """The rows within ranges of pixels, for one who knows which parts can have some."""
+        return self._with(_regions=(*self._regions, _sky.Ranges(ranges)))
+
+    def rename(self, names):
+        """The same rows with other names for some columns, a dict from old to new names."""
+        from ._together import renamed
+
+        return renamed(self, names)
 
     # Some of the rows
 
     def search(self, region):
         """The rows within a region of the sky. Files that cannot have any are not opened."""
-        if self._sky.ra is None or self._sky.dec is None:
+        if not self._sky.has_places or any(part.order is None for part in self.parts):
             raise ValueError("only a catalog of HATS says where its rows are on the sky")
         cells = [part.cells() for part in self.parts]
         counts = [len(some) for some in cells]
@@ -257,22 +299,75 @@ class Catalog:
         neighbours: so many rows of the other catalog does each row get, the nearest ones. None is for all.
         beyond: rows that are not farther than this are left out, for example the same star in the same catalog.
         how: "inner" leaves out rows without a neighbour. "left" keeps them, and the other columns lack values there.
+            "outer" also keeps the rows of the other catalog that are in no pair, after all others. The columns "_ra" and
+            "_dec" are then the places of all rows, those of this catalog where there is one.
         lists: each row comes once, and has all of its neighbours in a `Ragged` for each column.
         """
-        from ._pairs import Near, Pairs
+        from ._pairs import Near, paired
 
-        return Pairs(self, other, name, Near(arcsec, neighbours, beyond), how, lists)
+        return paired(self, other, name, Near(arcsec, neighbours, beyond), how, lists)
 
-    def join(self, other, name, on, *, how="inner", lists=False, arcsec=10.0):
+    def join(self, other, name, on=None, *, through=None, how="inner", lists=False, arcsec=10.0):
         """Pairs of rows that have the same value in a column, such as the number of a source. See `crossmatch`.
 
         on: the name of the column, or a pair of names if they differ.
+        through: an association catalog, which says which rows of the two catalogs belong together, instead of `on`. Its
+            own columns get the name with "_link." before them.
         arcsec: the places in the two catalogs do not differ by more than this.
         """
-        from ._pairs import Pairs, Same
+        from ._pairs import Same, linked, paired
 
+        if (on is None) == (through is None):
+            raise ValueError("a join needs either a column or an association catalog")
+        if through is not None:
+            return linked(self, other, name, through, how, lists, arcsec)
         left, right = (on, on) if isinstance(on, str) else on
-        return Pairs(self, other, name, Same(left, right, arcsec), how, lists)
+        return paired(self, other, name, Same(left, right, arcsec), how, lists)
+
+    def sample(self, sky_map, name, *, order=None, how="left"):
+        """The rows with the values of a map of the sky at their places, such as the dust in front of them.
+
+        sky_map: a catalog of HATS whose rows are pixels. A row counts for all places from its pixel on to that of the
+            next row in the same part.
+        order: rows of the map are pixels of this order, and count for nothing beyond. It matters if the map has holes.
+        how: "left" keeps rows for which the map has nothing, and "inner" does not.
+        """
+        from ._pairs import Under, paired
+
+        if how == "outer":
+            raise ValueError('how is "left" or "inner"')
+        return paired(self, sky_map, name, Under(order), how, False)
+
+    def extension(self, name, *, how=None):
+        """The rows with the columns of an extension, which has more about them in a catalog of its own. They get the
+        name and a dot before their names.
+
+        name: one of those that the collection says it has, or the address of a file `*.properties`.
+        how: "left" keeps rows that the extension does not have, and "inner" does not. The extension says it otherwise.
+        """
+        names = self.properties.get("all_extensions", "").split()
+        known = dict(zip(names[::2], names[1::2]))
+        if name in known and self._collection is not None:
+            files, place = self._files, f"{self._collection}/{known[name]}"
+        elif str(name).endswith(".properties"):
+            files, place = fsspec.core.url_to_fs(str(name))
+        else:
+            raise ValueError(f"there is no extension {name}. The collection has {', '.join(known) or 'none'}")
+        (text,) = texts(files, [place])
+        about = _pairs_in(text) if text else {}
+        missing = [key for key in ("hats_assn_join_table_url", *_JOINED[::3]) if key not in about]
+        if missing:
+            raise ValueError(f"{place} describes no extension: it has no {missing[0]}")
+        other = about["hats_assn_join_table_url"]
+        how_to_open = {"library": self._library, "device": self._device}
+        # Windows has places such as C:\catalogs, which do not begin with a slash.
+        if "://" in other or other.startswith("/") or PureWindowsPath(other).is_absolute():
+            other = open(other, **how_to_open)
+        else:
+            other = _opened(files, f"{place.rpartition('/')[0]}/{other.strip('/')}", how_to_open)
+        called = name if name in known else about.get("obs_collection", "extension")
+        how = how or about.get("hats_ext_join_style", "left")
+        return self.join(other, called, (about[_JOINED[0]], about[_JOINED[3]]), how=how)
 
     # The rows
 
@@ -280,21 +375,18 @@ class Catalog:
         """All rows as a table of Arrow, for pandas, polars and others."""
         catalog = self if where is None else self.where(where)
         tables = list(_stream(catalog, [(part, None) for part in catalog.parts], columns, lambda table: table))
-        return pa.concat_tables(tables) if tables else catalog._nothing(columns)
+        return below(tables) if tables else shape(catalog.schema, columns).empty_table()
 
     def _pixels(self):
         """The pixels of the finest order in which the rows are."""
-        return self._sky.pixels(self.table(self._sky.finest(self.schema.names) or [self._sky.ra, self._sky.dec]))
-
-    def _nothing(self, columns):
-        return self._any_reader().nothing(columns)
+        return self._sky.pixels(self.table(self._sky.finest(self.schema.names) or self._sky.columns()))
 
     def read(self, columns=None, *, where=None, fill=None):
         """All rows as one `Batch`, for what fits in memory. The arguments are those of `batches`."""
         catalog = self if where is None else self.where(where)
         plan = [(part, None) for part in catalog.parts]
-        batches = list(_stream(catalog, plan, columns, partial(batch_of, fill=fill)))
-        return catalog._finished(joined(batches) if batches else batch_of(catalog._nothing(columns), fill))
+        tables = list(_stream(catalog, plan, columns, lambda table: table))
+        return catalog._finished(batch_of_all(tables or [shape(catalog.schema, columns).empty_table()], fill))
 
     def _finished(self, batch):
         if self._library == "torch" and self._device is None and batch.is_ready():
@@ -350,7 +442,7 @@ class Catalog:
         with _pool(self._files) as pool:
             for made in _ahead(((partial(known, part), 0) for part in self.parts), pool, 2 * _threads(self._files)):
                 for name, one in made.items():
-                    found[name] = _both(found[name], one) if name in found else one
+                    found[name] = both(found[name], one) if name in found else one
         return found
 
 
@@ -363,10 +455,11 @@ def _add(made, name, known, count):
         "missing": known.null_count if known is not None and known.has_null_count else None,
         "values": count,
     }
-    made[name] = _both(made[name], one) if name in made else one
+    made[name] = both(made[name], one) if name in made else one
 
 
-def _both(one, other):
+def both(one, other):
+    """What two groups of rows say about a column."""
     made = {}
     for name, choose in (("min", min), ("max", max), ("missing", sum), ("values", sum)):
         values = [part[name] for part in (one, other)]
