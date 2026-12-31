@@ -248,7 +248,9 @@ def test_a_catalog_on_a_server_that_has_bad_moments(server, files, table, says, 
     """What it says once is asked again. What it always says about files that are not there is not."""
     pytest.importorskip("aiohttp")
     monkeypatch.setattr("time.sleep", lambda _: None)
-    server.files = {f"/{place.relative_to(files)}": place.read_bytes() for place in files.rglob("*") if place.is_file()}
+    server.files = {
+        f"/{place.relative_to(files).as_posix()}": place.read_bytes() for place in files.rglob("*") if place.is_file()
+    }
     if says == 403:
         # Servers that do not let one list files say this of those that are not there.
         server.missing = 403
