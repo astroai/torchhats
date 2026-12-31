@@ -133,8 +133,8 @@ read as a whole, and shuffled batches of it need `mix=1` and much memory.
 ## What LSDB does and this does not
 
 [LSDB](https://docs.lsdb.io) spreads work over many machines with Dask, and has data frames of pandas. It joins through
-association catalogs, joins by the nearest time (`merge_asof`), puts catalogs behind each other (`concat`), and draws maps.
-Its crossmatch also knows `how="outer"`. Here, the rows of the second catalog without a partner are
+association catalogs, joins by the nearest pixel (`merge_asof`), puts catalogs behind each other (`concat`), writes Lance,
+and draws maps. Its crossmatch also takes `how="outer"` and algorithms of one's own. Here, the rows of the second catalog without a partner are
 `ztf.crossmatch(gaia, "gaia", how="left").where(pc.field("gaia.source_id").is_null())`. A function for each file is a loop
 over `catalog[i].read()`.
 

@@ -134,7 +134,8 @@ class Ragged:
                 is_there = ~values.isnan()
                 values, some = values[is_there], rows[is_there]
             elif how != "sum":
-                values = values.to(torch.float64)
+                # GPUs of a Mac have no floats with 64 bits.
+                values = values.to(torch.float32 if values.device.type == "mps" else torch.float64)
             else:
                 values = values.long()
             made = values.new_full((len(self),), 0 if how == "sum" else torch.nan)

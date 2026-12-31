@@ -181,6 +181,35 @@ def test_join(left, right, distances, table, others):
     assert everything["other.number"].lengths.tolist() == counts[everything["id"]].tolist()
 
 
+@pytest.mark.parametrize("kind", [pa.int64(), pa.float64(), pa.string(), pa.large_string()])
+def test_join_by_missing_and_large_values(tmp_path, kind):
+    """No value is not the same as no value, and numbers beyond 2**53 stay apart."""
+    first = 100 if kind == pa.float64() else 5870536848431465216
+    rows = {"ra": np.full(6, 10.0), "dec": np.full(6, 20.0), "number": np.arange(6)}
+    one = [first, first + 1, None, first + 2, None, first + 4]
+    other = [first + 1, None, first + 2, first + 2, first + 3, None]
+    left, right = (
+        torchhats.write(tmp_path / name, rows | {"star": pa.array(some, pa.int64()).cast(kind)})
+        for name, some in (("one", one), ("other", other))
+    )
+    found = left.join(right, "other", "star").read(["number", "other.number"])
+    assert sorted(zip(*(found[name].tolist() for name in found))) == [(1, 0), (3, 2), (3, 3)]
+    found = left.join(right, "other", "star", how="left").read(["number", "other.number"], fill={"other.number": -1})
+    wanted = [(0, -1), (1, 0), (2, -1), (3, 2), (3, 3), (4, -1), (5, -1)]
+    assert sorted(zip(*(found[name].tolist() for name in found))) == wanted
+
+
+def test_join_by_different_types(tmp_path):
+    rows = {"ra": np.full(3, 10.0), "dec": np.full(3, 20.0), "number": np.arange(3)}
+    left = torchhats.write(tmp_path / "one", rows | {"star": np.array([5, 6, 7], "i4")})
+    right = torchhats.write(tmp_path / "other", rows | {"star": np.array([7, 5, 8], "i8")})
+    found = left.join(right, "other", "star").read(["number", "other.number"])
+    assert sorted(zip(*(found[name].tolist() for name in found))) == [(0, 1), (2, 0)]
+    texts = torchhats.write(tmp_path / "texts", rows | {"star": ["5", "6", "7"]})
+    with pytest.raises(TypeError, match="star"):
+        left.join(texts, "other", "star").read(["number"])
+
+
 def test_three_catalogs(left, right, distances):
     pairs = left.crossmatch(right, "one", 3).crossmatch(right, "two", 10, neighbours=None)
     batch = pairs.read(["id", "one.number", "two.number"])

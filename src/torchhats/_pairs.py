@@ -6,6 +6,7 @@ from typing import NamedTuple
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from . import _sky
 from ._catalog import Catalog
@@ -53,11 +54,11 @@ class Same:
         return [self.left, left.ra, left.dec], [self.right, right.ra, right.dec]
 
     def pairs(self, left, right):
-        one, other = (table[0].to_numpy() for table in (left, right))
-        _, codes = np.unique(np.concatenate([one, other]), return_inverse=True)
-        one, other = codes[: len(one)], codes[len(one) :]
+        one, other = self._codes(left[0], right[0])
         order = np.argsort(other, kind="stable")
         first, last = (np.searchsorted(other[order], one, side) for side in ("left", "right"))
+        # A row without a value belongs to none, not even to others without one.
+        last = np.where(one < 0, first, last)
         rows = np.repeat(np.arange(len(one)), last - first)
         others = order[
             np.arange(len(rows)) + np.repeat(first - (np.cumsum(last - first) - (last - first)), last - first)
@@ -65,6 +66,23 @@ class Same:
         places = [table[i].to_numpy() for table in (left, right) for i in (1, 2)]
         here, there = _sky.vectors(*places[:2]), _sky.vectors(*places[2:])
         return rows, others, np.degrees(_sky.distances(here[rows], there[others])) * 3600
+
+    def _codes(self, one, other):
+        """A number for each value of two columns, the same for those that are equal, and -1 for those that lack one."""
+        both = []
+        for column in (one, other):
+            if pa.types.is_dictionary(column.type):
+                column = column.cast(column.type.value_type)
+            if pa.types.is_floating(column.type):
+                column = pc.if_else(pc.is_nan(column), None, column)
+            both.append(pa.table({"values": column}))
+        try:
+            values = pa.concat_tables(both, promote_options="permissive")["values"]
+        except pa.ArrowException as error:
+            kinds = f"{self.left} has the type {one.type}, and {self.right} the type {other.type}"
+            raise TypeError(f"{kinds}, so no two of them are the same") from error
+        codes = values.combine_chunks().dictionary_encode().indices.fill_null(-1).to_numpy()
+        return codes[: len(one)], codes[len(one) :]
 
 
 class Pairs(Catalog):
