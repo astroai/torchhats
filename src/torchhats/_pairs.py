@@ -12,7 +12,7 @@ import pyarrow.compute as pc
 from . import _sky
 from ._catalog import _JOINED, Catalog
 from ._match import match
-from ._read import below, check, in_order, names_in, shape, split
+from ._read import below, check, in_order, names_in, shape, split, wanted
 
 # Groups of the first catalog are matched together until they have so many rows, because the second one is read for each.
 _TOGETHER = 1 << 18
@@ -550,8 +550,8 @@ class _PairReader:
         if pairs._where is None:
             return found
         table = self.take(unit, found, names_in(pairs._where, self.schema.names))
-        wanted = table.append_column(_ROW, pa.array(np.arange(table.num_rows))).filter(pairs._where)[_ROW].to_numpy()
-        return self._some(found, wanted)
+        table = wanted(table.append_column(_ROW, pa.array(np.arange(table.num_rows))), pairs._where)
+        return self._some(found, table[_ROW].to_numpy())
 
     @staticmethod
     def _some(found, rows):

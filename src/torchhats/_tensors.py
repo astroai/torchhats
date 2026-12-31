@@ -1,5 +1,6 @@
 """Columns of Arrow as tensors."""
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -7,8 +8,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import torch
 
+from ._read import below
+
 # From so many rows on, each column gets a thread.
 _MANY = 1 << 15
+# From so many bytes on, threads make the tensors of a table.
+_LARGE = 1 << 24
 
 
 class Ragged:
@@ -397,12 +402,32 @@ def _joined(columns):
     return Ragged(_joined(values), torch.cat(offsets))
 
 
-def batch_of(table, fill=None):
+def batch_of(table, fill=None, pool=None):
     """All columns of a table of Arrow. Texts stay in Arrow until `Batch.in_library`."""
     fill = fill or {}
     valid = {}
-    columns = {name: _column(column, name, fill, valid) for name, column in zip(table.column_names, table.columns)}
-    return Batch(columns, valid)
+
+    def made(name, column):
+        return _column(column, name, fill, valid)
+
+    columns = (map if pool is None else pool.map)(made, table.column_names, table.columns)
+    return Batch(dict(zip(table.column_names, columns)), valid)
+
+
+def batch_of_all(tables, fill=None):
+    """One batch with the rows of several tables."""
+    if len(tables) > 1:
+        try:
+            table = below(tables)
+            if table.nbytes < _LARGE:
+                return batch_of(table, fill)
+            # Most of the time goes into copies, which threads can make at the same time.
+            with ThreadPoolExecutor(min(4, os.cpu_count() or 1), "torchhats") as pool:
+                return batch_of(table, fill, pool)
+        except pa.ArrowInvalid:
+            # Lists and texts of all of them together can have too many entries for the offsets of Arrow with 32 bits.
+            pass
+    return joined([batch_of(table, fill) for table in tables])
 
 
 def _whole(column):
@@ -457,6 +482,9 @@ def _column(column, name, fill, valid):
 
 def _numbers(array, name, fill):
     """A tensor, and where it has values if some are missing."""
+    if pa.types.is_null(array.type):
+        # A column without any value, for which whoever wrote it knew no type.
+        array = array.cast(pa.float32())
     kind = array.type
     if pa.types.is_temporal(kind):
         # As many units since 1970 as the file has, such as microseconds.
@@ -499,10 +527,11 @@ def _bits(array):
 
 
 def _offsets(array, name):
-    if array.null_count:
+    offsets = array.offsets.to_numpy().astype(np.int64)
+    if array.null_count and np.diff(offsets)[~_bits(array)].any():
         # A list that is missing has no entries here, whatever the file has at its place.
         array = pc.fill_null(array, pa.scalar([], array.type))
-    offsets = array.offsets.to_numpy().astype(np.int64)
+        offsets = array.offsets.to_numpy().astype(np.int64)
     return array.values.slice(offsets[0], offsets[-1] - offsets[0]), torch.from_numpy(offsets - offsets[0])
 
 

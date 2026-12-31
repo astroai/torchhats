@@ -138,6 +138,8 @@ def test_all_types_of_columns(tmp_path):
         "lists": pa.array([[1, 2], None, [3]], pa.large_list(pa.int8())),
         "points": pa.array([[{"x": 1, "y": 2.0}], [], [{"x": 3, "y": 4.0}]]),
         "texts": pa.array([["a"], [], ["b", "c"]]),
+        "nothing": pa.nulls(3),
+        "nothings": pa.array([[None], [], []]),
     }
     path = tmp_path / "a.parquet"
     pq.write_table(pa.table(columns), path)
@@ -152,6 +154,8 @@ def test_all_types_of_columns(tmp_path):
     assert batch["lists"].offsets.tolist() == [0, 2, 2, 3] and batch["lists"].values.tolist() == [1, 2, 3]
     assert batch["points"].values["y"].tolist() == [2.0, 4.0]
     assert batch["texts"].values == ["a", "b", "c"]
+    assert batch["nothing"].isnan().all() and not batch.valid("nothing").any()
+    assert batch["nothings"].lengths.tolist() == [1, 0, 0] and batch["nothings"].values.isnan().all()
     pq.write_table(pa.table({"a": pa.array([[1, None]])}), path)
     with pytest.raises(ValueError, match="a lacks some values"):
         torchhats.open(path).read()

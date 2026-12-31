@@ -5,6 +5,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
+from pyarrow import acero
 
 from . import _sky
 from ._files import Far, Near, Pieces, Windows, again
@@ -13,6 +14,8 @@ from ._pages import Pages, joined_tables, joins
 PIXEL = "_healpix_29"
 # Columns with more bytes than this are unpacked in pieces, of about so many bytes, and are not read before that.
 _LARGE, _PIECE, _BUFFER = 1 << 28, 1 << 26, 1 << 20
+# To start threads takes longer than to read so many bytes, or to look at so many rows.
+_SMALL, _FEW = 1 << 20, 1 << 14
 _ROW = "__row"
 
 
@@ -24,11 +27,12 @@ class File:
         self._source = Near(place) if self.is_near else Far(files, place)
         # From a server, pyarrow gets the end of the file only, and later the columns.
         source = self._source.file if self.is_near else pa.BufferReader(self._source.end())
-        self._about = pq.ParquetFile(source, pre_buffer=False)
-        self.metadata = self._about.metadata
-        self.schema = self._about.schema_arrow
+        about = pq.ParquetFile(source, pre_buffer=False)
+        self.metadata, self.schema = about.metadata, about.schema_arrow
         self._leaves = None
         self._pages = None
+        # Opened files that no thread uses now, because several can read at once.
+        self._free = [about] if self.is_near else []
 
     def leaves(self, names):
         """The numbers of the columns of numbers that belong to some names."""
@@ -63,7 +67,7 @@ class File:
     def read(self, group, names, rows=None):
         """Some columns of a group, and of those all rows or the sorted `rows`."""
         if not names or rows is not None and not len(rows):
-            return self._about.read_row_groups([], columns=names)
+            return shape(self.schema, names).empty_table()
         about = self.metadata.row_group(group)
         if rows is None or 2 * len(rows) > about.num_rows or self.is_small(group, names):
             return self._whole(group, names, rows)
@@ -89,21 +93,25 @@ class File:
     def _whole(self, group, names, rows):
         about = self.metadata.row_group(group)
         extents = [_extent(about.column(i)) for i in self.leaves(names)]
-        is_large = self.size(group, names, unpacked=True) > _LARGE
-        how = {"buffer_size": _BUFFER} if is_large else {}
-        if self.is_near:
-            source = self._source.file
+        size = self.size(group, names, unpacked=True)
+        is_large = size > _LARGE
+        if is_large:
+            file = self._opened(self._source.file if self.is_near else Windows(self._source, extents), _BUFFER)
+        elif self.is_near:
+            try:
+                file = self._free.pop()
+            except IndexError:
+                file = self._opened(self._source.file)
         else:
-            source = (Windows if is_large else Pieces)(self._source, extents)
-        # One of its own for each read, because several threads read at once.
-        file = pq.ParquetFile(source, metadata=self.metadata, pre_buffer=False, **how)
+            file = self._opened(Pieces(self._source, extents))
         if rows is None or not is_large:
-            table = file.read_row_group(group, columns=names)
+            table = file.read_row_group(group, columns=names, use_threads=size > _SMALL)
+            if self.is_near and not is_large:
+                self._free.append(file)
             return table if rows is None else table.take(pa.array(rows))
         # Images of a few rows, for example, where the file has gigabytes in one group and no index of its pages.
-        size = max(about.num_rows * _PIECE // self.size(group, names, unpacked=True), 1)
         found, first = [], 0
-        for batch in file.iter_batches(size, row_groups=[group], columns=names):
+        for batch in file.iter_batches(max(about.num_rows * _PIECE // size, 1), row_groups=[group], columns=names):
             last = first + batch.num_rows
             mine = rows[np.searchsorted(rows, first) : np.searchsorted(rows, last)] - first
             if len(mine):
@@ -112,6 +120,9 @@ class File:
                 break
             first = last
         return pa.Table.from_batches(found)
+
+    def _opened(self, source, buffer_size=0):
+        return pq.ParquetFile(source, metadata=self.metadata, pre_buffer=False, buffer_size=buffer_size)
 
     def groups(self, where):
         """The groups of rows that can have what `where` wants, by the least and largest numbers of their columns."""
@@ -236,7 +247,7 @@ class Reader:
         if not is_in.all():
             table, rows = table.filter(pa.array(is_in)), rows[is_in]
         if self._where is not None:
-            table = table.append_column(_ROW, pa.array(rows)).filter(self._where)
+            table = wanted(table.append_column(_ROW, pa.array(rows)), self._where)
             rows = table[_ROW].to_numpy()
         return None if len(rows) == count else rows, table
 
@@ -374,6 +385,14 @@ def names_in(where, names):
     # Arrow has no function for this. A name too much only costs time.
     text = str(where)
     return [name for name in names if name in text]
+
+
+def wanted(table, where):
+    """The rows for which an expression is true."""
+    if table.num_rows > _FEW:
+        return table.filter(where)
+    steps = ("table_source", acero.TableSourceNodeOptions(table)), ("filter", acero.FilterNodeOptions(where))
+    return acero.Declaration.from_sequence([acero.Declaration(*step) for step in steps]).to_table(use_threads=False)
 
 
 def below(tables):

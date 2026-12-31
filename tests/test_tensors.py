@@ -5,7 +5,7 @@ import pyarrow as pa
 import pytest
 import torch
 
-from torchhats import Batch, Ragged
+from torchhats import Batch, Ragged, _tensors
 from torchhats._tensors import batch_of, joined
 from torchhats._write import table_of
 
@@ -277,3 +277,30 @@ def test_lists_of_things_with_parts():
     )
     curves = batch_of(pa.table({"x": curves}))["x"]
     assert curves[0]["mag"].lengths.tolist() == [2, 0] and curves[2]["mag"][0].tolist() == [3]
+
+
+def test_a_missing_list_with_entries():
+    """Arrow can have some at the place of a list that is missing, and nobody wants them."""
+    mask = pa.array([False, True, False])
+    lists = pa.ListArray.from_arrays(pa.array([0, 1, 3, 4], pa.int32()), pa.array([1.0, 2.0, 3.0, 4.0]), mask=mask)
+    curves = pa.StructArray.from_arrays([lists, lists], ["x", "y"], mask=mask)
+    batch = batch_of(pa.table({"list": lists, "curve": curves}))
+    assert batch["list"].values.tolist() == [1, 4] and batch["list"].lengths.tolist() == [1, 0, 1]
+    assert batch["curve"].values["y"].tolist() == [1, 4] and batch["curve"].lengths.tolist() == [1, 0, 1]
+
+
+@pytest.mark.parametrize("way", ["usual", "with threads", "too many entries"])
+def test_one_batch_of_several_tables(way, table, monkeypatch):
+    if way == "with threads":
+        monkeypatch.setattr(_tensors, "_LARGE", 0)
+    if way == "too many entries":
+
+        def below(tables):
+            raise pa.ArrowInvalid("offset overflow while concatenating arrays")
+
+        monkeypatch.setattr(_tensors, "below", below)
+    tables = [table.slice(start, 700) for start in range(0, 6000, 700)]
+    made = _tensors.batch_of_all(tables, {"count": -1}).in_library("torch")
+    assert table_of(made).equals(table_of(batch_of(table, {"count": -1}).in_library("torch"))) and made.rows == 6000
+    for name in ("count", "parallax"):
+        assert made.valid(name).tolist() == table[name].is_valid().to_pylist()

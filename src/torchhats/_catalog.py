@@ -22,7 +22,7 @@ from torch.utils.data import IterableDataset, get_worker_info
 from . import _sky
 from ._files import again, texts
 from ._read import File, Part, Reader, Sky, below, shape
-from ._tensors import batch_of, joined
+from ._tensors import batch_of, batch_of_all, joined
 
 _FOLDERS = {"Norder", "Dir", "Npix"}
 # What an association catalog says: the column of the first catalog, that of its own with the same values, that with the
@@ -383,10 +383,8 @@ class Catalog:
         """All rows as one `Batch`, for what fits in memory. The arguments are those of `batches`."""
         catalog = self if where is None else self.where(where)
         plan = [(part, None) for part in catalog.parts]
-        batches = list(_stream(catalog, plan, columns, partial(batch_of, fill=fill)))
-        return catalog._finished(
-            joined(batches) if batches else batch_of(shape(catalog.schema, columns).empty_table(), fill)
-        )
+        tables = list(_stream(catalog, plan, columns, lambda table: table))
+        return catalog._finished(batch_of_all(tables or [shape(catalog.schema, columns).empty_table()], fill))
 
     def _finished(self, batch):
         if self._library == "torch" and self._device is None and batch.is_ready():

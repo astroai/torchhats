@@ -93,10 +93,10 @@ both.batches(4096, ["source_id", "ra", "dec", "bp_rp"], shuffle=True)  # rows of
 
 ## Missing values
 
-Floats are NaN where the file has no value. Whole numbers have nothing like that, so such a column is an error until
-`fill={"column": -1}` says what to put there. `batch.valid("column")` says which numbers are in the file. Within lists,
-`fill` takes the name `"lightcurve.g_flux"`. Days and times are whole numbers since 1970 in the unit of the file. Texts are
-lists of `str`.
+Floats are NaN where the file has no value, and so is a column that has no value and no type. Whole numbers have nothing
+like that, so such a column is an error until `fill={"column": -1}` says what to put there. `batch.valid("column")` says
+which numbers are in the file. Within lists, `fill` takes the name `"lightcurve.g_flux"`. Days and times are whole numbers
+since 1970 in the unit of the file. Texts are lists of `str`.
 
 ## Write
 

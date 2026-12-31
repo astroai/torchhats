@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ._catalog import Catalog, both
-from ._read import PIXEL, Part, has, names_in, shape, split
+from ._read import PIXEL, Part, has, names_in, shape, split, wanted
 
 _ROW = "__row"
 
@@ -227,7 +227,8 @@ class _Reader:
         if self._late is None:
             return found, None
         table = self.take(unit, (found, None), names_in(self._late, self.schema.names))
-        return found, table.append_column(_ROW, pa.array(np.arange(table.num_rows))).filter(self._late)[_ROW].to_numpy()
+        table = wanted(table.append_column(_ROW, pa.array(np.arange(table.num_rows))), self._late)
+        return found, table[_ROW].to_numpy()
 
     def count(self, unit, found):
         return self._reader.count(unit, found[0]) if found[1] is None else len(found[1])
